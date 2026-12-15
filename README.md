@@ -10,11 +10,11 @@ SavLink eliminates the need for you to manually configure complex concepts to si
 
 ```mermaid
 flowchart TB
-    A[Applications<br/>Windows desktop · Android · Linux] --> B[Filesystem integration<br/>WinFsp · Android Storage Access Framework]
-    B --> C[SavLink C++ Core<br/>Discovery · pairing · permissions · filesystem protocol]
-    C --> D[Security<br/>P-256 device identity · TLS 1.3 sessions]
-    D --> E[LAN transports<br/>Wi-Fi · Ethernet]```
-
+    A["Applications<br/>Windows desktop · Android · Linux"] --> B["Filesystem integration<br/>WinFsp · Android Storage Access Framework"]
+    B --> C["SavLink C++ Core<br/>Discovery · pairing · permissions · filesystem protocol"]
+    C --> D["Security<br/>P-256 device identity · TLS 1.3 sessions"]
+    D --> E["LAN transports<br/>Wi-Fi · Ethernet"]
+```
 
 ## Features and implementation status
 
@@ -66,7 +66,7 @@ Windows integration tests are registered when PowerShell is available. WinFsp-sp
 The Android project uses Gradle and requires an installed Android SDK. From the repository root, build the debug APK with the platform wrapper:
 
 ```powershell
-.\apps\android\gradlew.bat -p apps\android :app:assembleDebug
+.\\apps\\android\\gradlew.bat -p apps\\android :app:assembleDebug
 ```
 
 On Linux or macOS, use the shell wrapper:
