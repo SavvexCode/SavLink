@@ -3,6 +3,8 @@
 SavLink is a secure, peer-to-peer remote filesystem that lets trusted devices access owner-approved folders across a local network. Its C++ core provides device discovery, pairing, authenticated sessions, and filesystem operations, while platform adapters connect those capabilities to familiar file-management interfaces.
 
 SavLink is designed for local-first use over Wi-Fi and Ethernet, without requiring a cloud account or internet connection.
+You can easily mount and connect  devices easily while offline; using wifi,ethernet and letter USB to USB cables.
+SavLink eliminates the need for you to manually configure complex concepts to simply connect your devices.For instance when connected two winows PCs with ethernet cable you would need to manually configure IP Adresses,disable some feature and more.With SavLink you need only install it on both devices and hundles the rest for yah. 
 
 ## Architecture
 
@@ -12,7 +14,7 @@ flowchart TB
     B --> C[SavLink C++ Core<br/>Discovery · pairing · permissions · filesystem protocol]
     C --> D[Security<br/>P-256 device identity · TLS 1.3 sessions]
     D --> E[LAN transports<br/>Wi-Fi · Ethernet]
-```
+
 
 ## Features and implementation status
 
