@@ -1,0 +1,877 @@
+#include "savlink/winfsp_remote.hpp"
+
+#include "savlink/secure_transport.hpp"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#ifdef _MSC_VER
+typedef LONG *PNTSTATUS;
+#endif
+#include <cstddef>
+#ifndef _MSC_VER
+#ifdef _ReadWriteBarrier
+#undef _ReadWriteBarrier
+#endif
+inline void _ReadWriteBarrier(void) { __asm__ __volatile__("" ::: "memory"); }
+#endif
+#include <winfsp/winfsp.h>
+#include <sddl.h>
+
+static_assert(sizeof(FSP_FSCTL_VOLUME_PARAMS) == 504,
+              "WinFsp volume parameter ABI does not match the x64 SDK layout");
+static_assert(sizeof(FSP_FILE_SYSTEM) == 792,
+              "WinFsp file system ABI does not match the x64 SDK layout");
+static_assert(sizeof(FSP_FILE_SYSTEM_INTERFACE) == 512,
+              "WinFsp callback interface ABI does not match the x64 SDK layout");
+static_assert(offsetof(FSP_FILE_SYSTEM, Interface) == 728,
+              "WinFsp callback interface offset does not match the x64 SDK layout");
+
+#include <algorithm>
+#include <cctype>
+#include <iterator>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace
+{
+    HANDLE debug_log_handle = INVALID_HANDLE_VALUE;
+
+    void trace_callback(const char* name) noexcept
+    {
+        static std::mutex trace_mutex;
+        try
+        {
+            std::lock_guard<std::mutex> lock(trace_mutex);
+            std::ofstream log("winfsp-callback.log", std::ios::app);
+            if (log) log << name << '\n';
+        }
+        catch (...) {}
+    }
+
+    struct MountState
+    {
+        explicit MountState(const char* host, std::uint16_t port, bool writable_mount)
+            : client(host, port), writable(writable_mount) {}
+        savlink::secure::RemoteFilesystemClient client;
+        bool writable{};
+    };
+
+    struct OpenContext
+    {
+        std::string path;
+        std::uint64_t remote_handle{};
+        std::uint64_t size{};
+        std::uint64_t session_generation{};
+        PVOID dir_buffer{};
+        bool directory{};
+        bool writable{};
+    };
+
+    std::string utf8(PWSTR value)
+    {
+        if (!value) return {};
+        const int needed = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+            value, -1, nullptr, 0, nullptr, nullptr);
+        if (needed <= 0) throw std::runtime_error("Invalid UTF-16 path from Windows");
+        std::string result(static_cast<std::size_t>(needed), '\0');
+        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+            value, -1, result.data(), needed, nullptr, nullptr) <= 0)
+            throw std::runtime_error("Could not convert Windows path to UTF-8");
+        result.resize(static_cast<std::size_t>(needed - 1));
+        for (auto& ch : result) if (ch == '\\') ch = '/';
+        while (!result.empty() && result.front() == '/') result.erase(result.begin());
+        return result;
+    }
+
+    std::wstring wide(const std::string& value)
+    {
+        if (value.empty()) return {};
+        const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            value.data(), static_cast<int>(value.size()), nullptr, 0);
+        if (needed <= 0) throw std::runtime_error("Remote filename is not valid UTF-8");
+        std::wstring result(static_cast<std::size_t>(needed), L'\0');
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            value.data(), static_cast<int>(value.size()), result.data(), needed) <= 0)
+            throw std::runtime_error("Could not convert remote filename to UTF-16");
+        return result;
+    }
+
+    std::string join_path(const std::string& parent, const std::wstring& child)
+    {
+        const auto name = utf8(const_cast<PWSTR>(child.c_str()));
+        return parent.empty() ? name : parent + "/" + name;
+    }
+
+    UINT64 filetime_from_unix_ns(std::int64_t ns)
+    {
+        constexpr UINT64 epoch = 116444736000000000ULL;
+        if (ns <= 0) return epoch;
+        const auto ticks = static_cast<UINT64>(ns / 100);
+        return ticks > UINT64_MAX - epoch ? UINT64_MAX : epoch + ticks;
+    }
+
+    void fill_file_info(const savlink::fsproto::Metadata& metadata,
+                        FSP_FSCTL_FILE_INFO* info)
+    {
+        std::memset(info, 0, sizeof(*info));
+        const bool directory = metadata.type == savlink::fsproto::EntryType::directory;
+        info->FileAttributes = metadata.attributes;
+        if (directory) info->FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
+        else if (info->FileAttributes == 0) info->FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        info->FileSize = directory ? 0 : metadata.size;
+        info->AllocationSize = directory ? 0 : ((metadata.size + 4095ULL) & ~4095ULL);
+        const auto timestamp = filetime_from_unix_ns(metadata.modified_unix_ns);
+        info->CreationTime = timestamp;
+        info->LastAccessTime = timestamp;
+        info->LastWriteTime = timestamp;
+        info->ChangeTime = timestamp;
+        info->HardLinks = 1;
+    }
+
+    bool contains_ci(const std::string& haystack, const char* needle)
+    {
+        const auto needle_len = std::strlen(needle);
+        if (needle_len == 0) return true;
+        auto it = std::search(
+            haystack.begin(), haystack.end(),
+            needle, needle + needle_len,
+            [](char a, char b) {
+                return std::tolower(static_cast<unsigned char>(a)) ==
+                       std::tolower(static_cast<unsigned char>(b));
+            });
+        return it != haystack.end();
+    }
+
+    bool is_stale_handle_error(const std::string& message)
+    {
+        return contains_ci(message, "unknown or closed") ||
+               contains_ci(message, "invalid file handle") ||
+               contains_ci(message, "disconnected") ||
+               contains_ci(message, "socket send failed") ||
+               contains_ci(message, "timed out") ||
+               contains_ci(message, "decryptmessage") ||
+               contains_ci(message, "encryptmessage");
+    }
+
+    NTSTATUS map_exception(const std::exception& error)
+    {
+        const std::string message = error.what();
+        if (contains_ci(message, "not found") ||
+            contains_ci(message, "no such") ||
+            contains_ci(message, "does not exist") ||
+            contains_ci(message, "document metadata unavailable"))
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        if (contains_ci(message, "already exists"))
+            return STATUS_OBJECT_NAME_COLLISION;
+        if (contains_ci(message, "read-only"))
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        if (contains_ci(message, "not empty"))
+            return STATUS_DIRECTORY_NOT_EMPTY;
+        if (contains_ci(message, "not a directory"))
+            return STATUS_NOT_A_DIRECTORY;
+        if (contains_ci(message, "is a directory") ||
+            contains_ci(message, "directory as a file") ||
+            contains_ci(message, "open a directory"))
+            return STATUS_FILE_IS_A_DIRECTORY;
+        if (contains_ci(message, "outside the opened file") ||
+            contains_ci(message, "beyond end of file"))
+            return STATUS_END_OF_FILE;
+        if (contains_ci(message, "access denied") ||
+            contains_ci(message, "permission") ||
+            contains_ci(message, "refused") ||
+            contains_ci(message, "does not permit"))
+            return STATUS_ACCESS_DENIED;
+        return STATUS_IO_DEVICE_ERROR;
+    }
+
+    MountState* state(FSP_FILE_SYSTEM* fs)
+    {
+        return static_cast<MountState*>(fs->UserContext);
+    }
+
+    NTSTATUS get_volume_info(FSP_FILE_SYSTEM*, FSP_FSCTL_VOLUME_INFO* info)
+    {
+        trace_callback("GetVolumeInfo");
+        std::memset(info, 0, sizeof(*info));
+        const wchar_t label[] = L"SavLink";
+        info->VolumeLabelLength = static_cast<UINT16>((std::size(label) - 1) * sizeof(wchar_t));
+        std::memcpy(info->VolumeLabel, label, info->VolumeLabelLength);
+        return STATUS_SUCCESS;
+    }
+
+    NTSTATUS set_volume_label(FSP_FILE_SYSTEM*, PWSTR label, FSP_FSCTL_VOLUME_INFO* info)
+    {
+        std::memset(info, 0, sizeof(*info));
+        const auto length = std::min<std::size_t>(wcslen(label), std::size(info->VolumeLabel));
+        info->VolumeLabelLength = static_cast<UINT16>(length * sizeof(wchar_t));
+        std::memcpy(info->VolumeLabel, label, info->VolumeLabelLength);
+        return STATUS_SUCCESS;
+    }
+
+    NTSTATUS get_security_by_name(FSP_FILE_SYSTEM* fs, PWSTR file_name,
+        PUINT32 attributes, PSECURITY_DESCRIPTOR security, SIZE_T* security_size)
+    {
+        trace_callback("GetSecurityByName");
+        (void)security;
+        try
+        {
+            const auto metadata = state(fs)->client.stat(utf8(file_name));
+            if (attributes)
+            {
+                *attributes = metadata.attributes;
+                if (metadata.type == savlink::fsproto::EntryType::directory)
+                    *attributes |= FILE_ATTRIBUTE_DIRECTORY;
+                else if (*attributes == 0)
+                    *attributes = FILE_ATTRIBUTE_NORMAL;
+            }
+            // PersistentAcls is disabled for this read-only remote volume.
+            // Report no per-file security descriptor; WinFsp will not perform
+            // a user-mode ACL check against a synthetic descriptor.
+            if (security_size) *security_size = 0;
+            return STATUS_SUCCESS;
+        }
+        catch (const std::exception& error)
+        {
+            trace_callback((std::string("GetSecurityByNameError: ") + error.what()).c_str());
+            return map_exception(error);
+        }
+    }
+
+    NTSTATUS open_remote(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options,
+        UINT32 granted_access, PVOID* file_context, FSP_FSCTL_FILE_INFO* info)
+    {
+        trace_callback("Open");
+        try
+        {
+            if (!state(fs)->writable &&
+                (granted_access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA |
+                                   FILE_WRITE_ATTRIBUTES | DELETE)))
+                return STATUS_MEDIA_WRITE_PROTECTED;
+
+            auto context = std::make_unique<OpenContext>();
+            context->path = utf8(file_name);
+            const auto metadata = state(fs)->client.stat(context->path);
+            context->directory = metadata.type == savlink::fsproto::EntryType::directory;
+            if (context->directory && (create_options & 0x00000040U /* FILE_NON_DIRECTORY_FILE */))
+                return STATUS_FILE_IS_A_DIRECTORY;
+            if (!context->directory && (create_options & 0x00000001U /* FILE_DIRECTORY_FILE */))
+                return STATUS_NOT_A_DIRECTORY;
+
+            context->size = metadata.size;
+            context->writable = (granted_access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
+            if (!context->directory)
+            {
+                context->remote_handle = state(fs)->client.open({
+                    context->path,
+                    context->writable
+                        ? savlink::fsproto::AccessMode::read_write
+                        : savlink::fsproto::AccessMode::read,
+                    savlink::fsproto::CreateMode::open_existing});
+                context->session_generation = state(fs)->client.session_generation();
+            }
+            fill_file_info(metadata, info);
+            *file_context = context.release();
+            return STATUS_SUCCESS;
+        }
+        catch (const std::exception& error)
+        {
+            trace_callback((std::string("OpenError: ") + error.what()).c_str());
+            return map_exception(error);
+        }
+    }
+
+    NTSTATUS create_remote(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options,
+        UINT32 granted_access, UINT32 file_attributes, PSECURITY_DESCRIPTOR,
+        UINT64, PVOID* file_context, FSP_FSCTL_FILE_INFO* info)
+    {
+        trace_callback("Create");
+        try
+        {
+            if (!state(fs)->writable) return STATUS_MEDIA_WRITE_PROTECTED;
+            auto context = std::make_unique<OpenContext>();
+            context->path = utf8(file_name);
+            if ((file_attributes & FILE_ATTRIBUTE_DIRECTORY) || (create_options & 0x00000001U))
+            {
+                state(fs)->client.make_directory(context->path);
+                context->directory = true;
+            }
+            else
+            {
+                const auto access = (granted_access & (GENERIC_READ | FILE_READ_DATA))
+                    ? savlink::fsproto::AccessMode::read_write
+                    : savlink::fsproto::AccessMode::write;
+                context->writable = true;
+                context->remote_handle = state(fs)->client.open({
+                    context->path, access, savlink::fsproto::CreateMode::create_new});
+                context->session_generation = state(fs)->client.session_generation();
+            }
+            const auto metadata = state(fs)->client.stat(context->path);
+            context->size = metadata.size;
+            fill_file_info(metadata, info);
+            *file_context = context.release();
+            return STATUS_SUCCESS;
+        }
+        catch (const std::exception& error)
+        {
+            trace_callback((std::string("CreateError: ") + error.what()).c_str());
+            return map_exception(error);
+        }
+    }
+
+    VOID cleanup_remote(FSP_FILE_SYSTEM* fs, PVOID file_context, PWSTR, ULONG flags)
+    {
+        auto* context = static_cast<OpenContext*>(file_context);
+        if (!context || !state(fs)->writable || !(flags & FspCleanupDelete)) return;
+        try { state(fs)->client.remove(context->path, false); }
+        catch (...) {}
+    }
+
+    VOID close_remote(FSP_FILE_SYSTEM* fs, PVOID file_context)
+    {
+        std::unique_ptr<OpenContext> context(static_cast<OpenContext*>(file_context));
+        if (!context) return;
+        if (context->dir_buffer)
+            FspFileSystemDeleteDirectoryBuffer(&context->dir_buffer);
+        if (!context->directory && context->remote_handle &&
+            context->session_generation == state(fs)->client.session_generation())
+        {
+            try { state(fs)->client.close(context->remote_handle); }
+            catch (...) {}
+        }
+    }
+
+    NTSTATUS read_remote(FSP_FILE_SYSTEM* fs, PVOID file_context, PVOID buffer,
+        UINT64 offset, ULONG length, PULONG transferred)
+    {
+        trace_callback("Read");
+        try
+        {
+            auto* context = static_cast<OpenContext*>(file_context);
+            if (!context || context->directory) return STATUS_FILE_IS_A_DIRECTORY;
+            *transferred = 0;
+            if (length == 0) return STATUS_SUCCESS;
+            // The file size was captured by OPEN/WRITE. Do not issue a separate STAT RPC
+            // for every READ: that doubles round trips and can stall Explorer/media reads.
+            if (offset >= context->size) return STATUS_END_OF_FILE;
+
+            // WinFsp commonly asks for a full cache-sized block (for example 4096 bytes)
+            // even when fewer bytes remain in the remote file. READ must stop at EOF.
+            const auto available = context->size - offset;
+            const auto bounded_length = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(
+                    std::min<std::uint64_t>(length, savlink::fsproto::max_io_chunk),
+                    available));
+            if (bounded_length == 0) return STATUS_END_OF_FILE;
+
+            auto& client = state(fs)->client;
+            std::vector<std::uint8_t> bytes;
+            for (int attempt = 0; attempt < 2; ++attempt)
+            {
+                if (!context->writable &&
+                    (!context->remote_handle || context->session_generation != client.session_generation()))
+                {
+                    context->remote_handle = client.open({
+                        context->path,
+                        savlink::fsproto::AccessMode::read,
+                        savlink::fsproto::CreateMode::open_existing});
+                    context->session_generation = client.session_generation();
+                }
+
+                try
+                {
+                    bytes = client.read(context->remote_handle, offset, bounded_length);
+                    break;
+                }
+                catch (const std::exception& read_error)
+                {
+                    if (attempt == 0 && !context->writable && is_stale_handle_error(read_error.what()))
+                    {
+                        context->remote_handle = 0;
+                        continue;
+                    }
+                    throw;
+                }
+            }
+
+            if (bytes.empty()) return STATUS_END_OF_FILE;
+            std::memcpy(buffer, bytes.data(), bytes.size());
+            *transferred = static_cast<ULONG>(bytes.size());
+            return STATUS_SUCCESS;
+        }
+        catch (const std::exception& error)
+        {
+            trace_callback((std::string("ReadError: ") + error.what()).c_str());
+            return map_exception(error);
+        }
+    }
+
+    NTSTATUS overwrite_remote(FSP_FILE_SYSTEM* fs, PVOID file_context, UINT32,
+        BOOLEAN, UINT64, FSP_FSCTL_FILE_INFO* info)
+    {
+        try
+        {
+            if (!state(fs)->writable) return STATUS_MEDIA_WRITE_PROTECTED;
+            auto* context = static_cast<OpenContext*>(file_context);
+            if (!context || context->directory) return STATUS_FILE_IS_A_DIRECTORY;
+            if (context->remote_handle &&
+                context->session_generation == state(fs)->client.session_generation())
+                state(fs)->client.close(context->remote_handle);
+            context->writable = true;
+            context->remote_handle = state(fs)->client.open({context->path,
+                savlink::fsproto::AccessMode::read_write,
+                savlink::fsproto::CreateMode::create_always});
+            context->session_generation = state(fs)->client.session_generation();
+            const auto metadata = state(fs)->client.stat(context->path);
+            context->size = metadata.size;
+            fill_file_info(metadata, info);
+            return STATUS_SUCCESS;
+        }
+        catch (const std::exception& error) { return map_exception(error); }
+    }
+
+    NTSTATUS write_remote(FSP_FILE_SYSTEM* fs, PVOID file_context, PVOID buffer,
+        UINT64 offset, ULONG length, BOOLEAN write_to_eof, BOOLEAN constrained_io,
+        PULONG transferred, FSP_FSCTL_FILE_INFO* info)
+    {
+        try
+        {
+            if (!state(fs)->writable) return STATUS_MEDIA_WRITE_PROTECTED;
+            auto* context = static_cast<OpenContext*>(file_context);
+            if (!context || context->directory) return STATUS_FILE_IS_A_DIRECTORY;
+            *transferred = 0;
+            if (constrained_io)
+            {
+                const auto current = state(fs)->client.stat(context->path).size;
+                context->size = current;
+                if (offset >= current)
+                {
+                    if (info) fill_file_info(state(fs)->client.stat(context->path), info);
+                    return STATUS_SUCCESS;
+                }
+                length = static_cast<ULONG>(std::min<std::uint64_t>(length, current - offset));
+            }
+            else if (write_to_eof)
+            {
+                offset = state(fs)->client.stat(context->path).size;
+            }
+            std::vector<std::uint8_t> bytes(length);
+            if (length) std::memcpy(bytes.data(), buffer, length);
+            *transferred = state(fs)->client.write(context->remote_handle, offset, bytes);
+            const auto metadata = state(fs)->client.stat(context->path);
+            context->size = metadata.size;
+            fill_file_info(metadata, info);
+            return STATUS_SUCCESS;
+        }
+        catch (const std::exception& error) { return map_exception(error); }
+    }
+
+    NTSTATUS flush_remote(FSP_FILE_SYSTEM* fs, PVOID file_context, FSP_FSCTL_FILE_INFO* info)
+    {
+        try
+        {
+            if (file_context)
+            {
+                auto* context = static_cast<OpenContext*>(file_context);
+                if (state(fs)->writable && !context->directory && context->remote_handle)
+                    state(fs)->client.flush(context->remote_handle);
+                if (info) fill_file_info(state(fs)->client.stat(context->path), info);
+            }
+            return STATUS_SUCCESS;
+        }
+        catch (const std::exception& error) { return map_exception(error); }
+    }
+
+    NTSTATUS get_file_info(FSP_FILE_SYSTEM* fs, PVOID file_context, FSP_FSCTL_FILE_INFO* info)
+    {
+        trace_callback("GetFileInfo");
+        try
+        {
+            auto* context = static_cast<OpenContext*>(file_context);
+            if (!context) return STATUS_INVALID_PARAMETER;
+            fill_file_info(state(fs)->client.stat(context->path), info);
+            return STATUS_SUCCESS;
+        }
+        catch (const std::exception& error) { return map_exception(error); }
+    }
+
+    NTSTATUS get_security(FSP_FILE_SYSTEM* fs, PVOID, PSECURITY_DESCRIPTOR security,
+        SIZE_T* security_size)
+    {
+        if (!security_size) return STATUS_INVALID_PARAMETER;
+        const wchar_t* sddl = state(fs)->writable ? L"D:P(A;;FA;;;WD)" : L"D:P(A;;FR;;;WD)";
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, SDDL_REVISION_1, &descriptor, nullptr))
+            return FspNtStatusFromWin32(GetLastError());
+        const auto required = static_cast<SIZE_T>(GetSecurityDescriptorLength(descriptor));
+        if (*security_size < required)
+        {
+            *security_size = required;
+            LocalFree(descriptor);
+            return STATUS_BUFFER_OVERFLOW;
+        }
+        *security_size = required;
+        if (security) std::memcpy(security, descriptor, required);
+        LocalFree(descriptor);
+        return STATUS_SUCCESS;
+    }
+
+    NTSTATUS set_security_readonly(FSP_FILE_SYSTEM*, PVOID, SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR)
+    {
+        return STATUS_MEDIA_WRITE_PROTECTED;
+    }
+
+    NTSTATUS set_basic_info_remote(FSP_FILE_SYSTEM* fs, PVOID file_context, UINT32, UINT64, UINT64,
+        UINT64, UINT64, FSP_FSCTL_FILE_INFO* info)
+    {
+        if (!state(fs)->writable) return STATUS_MEDIA_WRITE_PROTECTED;
+        try
+        {
+            auto* context = static_cast<OpenContext*>(file_context);
+            if (context && info)
+            {
+                const auto metadata = state(fs)->client.stat(context->path);
+                context->size = metadata.size;
+                fill_file_info(metadata, info);
+            }
+            return STATUS_SUCCESS;
+        }
+        catch (const std::exception& error) { return map_exception(error); }
+    }
+
+    NTSTATUS set_file_size_remote(FSP_FILE_SYSTEM* fs, PVOID file_context, UINT64 size,
+        BOOLEAN, FSP_FSCTL_FILE_INFO* info)
+    {
+        try
+        {
+            if (!state(fs)->writable) return STATUS_MEDIA_WRITE_PROTECTED;
+            auto* context = static_cast<OpenContext*>(file_context);
+            if (!context || context->directory) return STATUS_FILE_IS_A_DIRECTORY;
+            const auto current = state(fs)->client.stat(context->path).size;
+            if (size == 0 && current != 0)
+            {
+                if (context->remote_handle &&
+                    context->session_generation == state(fs)->client.session_generation())
+                    state(fs)->client.close(context->remote_handle);
+                context->remote_handle = state(fs)->client.open({context->path,
+                    savlink::fsproto::AccessMode::read_write,
+                    savlink::fsproto::CreateMode::truncate_existing});
+                context->session_generation = state(fs)->client.session_generation();
+            }
+            else if (size > current)
+            {
+                std::vector<std::uint8_t> tail{0};
+                (void)state(fs)->client.write(context->remote_handle, size - 1, tail);
+            }
+            else if (size < current)
+                return STATUS_NOT_SUPPORTED;
+            const auto metadata = state(fs)->client.stat(context->path);
+            context->size = metadata.size;
+            fill_file_info(metadata, info);
+            return STATUS_SUCCESS;
+        }
+        catch (const std::exception& error) { return map_exception(error); }
+    }
+
+    NTSTATUS can_delete_remote(FSP_FILE_SYSTEM* fs, PVOID file_context, PWSTR)
+    {
+        try
+        {
+            if (!state(fs)->writable) return STATUS_MEDIA_WRITE_PROTECTED;
+            auto* context = static_cast<OpenContext*>(file_context);
+            if (!context) return STATUS_INVALID_PARAMETER;
+            const auto metadata = state(fs)->client.stat(context->path);
+            if (metadata.type == savlink::fsproto::EntryType::directory &&
+                !state(fs)->client.list(context->path).empty()) return STATUS_DIRECTORY_NOT_EMPTY;
+            return STATUS_SUCCESS;
+        }
+        catch (const std::exception& error) { return map_exception(error); }
+    }
+
+    NTSTATUS rename_remote(FSP_FILE_SYSTEM* fs, PVOID file_context, PWSTR file_name,
+        PWSTR new_file_name, BOOLEAN replace_if_exists)
+    {
+        try
+        {
+            if (!state(fs)->writable) return STATUS_MEDIA_WRITE_PROTECTED;
+            auto* context = static_cast<OpenContext*>(file_context);
+            if (!context) return STATUS_INVALID_PARAMETER;
+            const auto destination = utf8(new_file_name);
+            state(fs)->client.rename(context->path, destination, replace_if_exists != FALSE);
+            context->path = destination;
+            (void)file_name;
+            return STATUS_SUCCESS;
+        }
+        catch (const std::exception& error) { return map_exception(error); }
+    }
+
+    NTSTATUS read_directory(FSP_FILE_SYSTEM* fs, PVOID file_context,
+        PWSTR, PWSTR marker, PVOID buffer, ULONG length, PULONG transferred)
+    {
+        trace_callback("ReadDirectory");
+        *transferred = 0;
+        auto* context = static_cast<OpenContext*>(file_context);
+        if (!context || !context->directory) return STATUS_NOT_A_DIRECTORY;
+
+        NTSTATUS status = STATUS_SUCCESS;
+        if (FspFileSystemAcquireDirectoryBuffer(&context->dir_buffer, marker == nullptr, &status))
+        {
+            try
+            {
+                const auto entries = state(fs)->client.list(context->path);
+                for (const auto& entry : entries)
+                {
+                    const auto name = wide(entry.name);
+                    const auto bytes = name.size() * sizeof(wchar_t);
+                    std::vector<std::uint8_t> storage(sizeof(FSP_FSCTL_DIR_INFO) + bytes);
+                    auto* dir_info = reinterpret_cast<FSP_FSCTL_DIR_INFO*>(storage.data());
+                    std::memset(storage.data(), 0, storage.size());
+                    dir_info->Size = static_cast<UINT16>(sizeof(FSP_FSCTL_DIR_INFO) + bytes);
+                    fill_file_info(entry.metadata, &dir_info->FileInfo);
+                    if (bytes) std::memcpy(dir_info->FileNameBuf, name.data(), bytes);
+                    if (!FspFileSystemFillDirectoryBuffer(&context->dir_buffer, dir_info, &status))
+                        break;
+                }
+            }
+            catch (const std::exception& error)
+            {
+                trace_callback((std::string("ReadDirectoryError: ") + error.what()).c_str());
+                status = map_exception(error);
+            }
+            FspFileSystemReleaseDirectoryBuffer(&context->dir_buffer);
+        }
+
+        if (!NT_SUCCESS(status)) return status;
+        FspFileSystemReadDirectoryBuffer(&context->dir_buffer, marker, buffer, length, transferred);
+        return STATUS_SUCCESS;
+    }
+
+    NTSTATUS get_dir_info_by_name(FSP_FILE_SYSTEM* fs, PVOID parent_context,
+        PWSTR file_name, FSP_FSCTL_DIR_INFO* dir_info)
+    {
+        trace_callback("GetDirInfoByName");
+        try
+        {
+            auto* parent = static_cast<OpenContext*>(parent_context);
+            if (!parent || !parent->directory) return STATUS_NOT_A_DIRECTORY;
+            const auto path = join_path(parent->path, file_name);
+            const auto metadata = state(fs)->client.stat(path);
+            const auto name = std::wstring(file_name);
+            const auto bytes = name.size() * sizeof(wchar_t);
+            std::memset(dir_info, 0, sizeof(FSP_FSCTL_DIR_INFO));
+            dir_info->Size = static_cast<UINT16>(sizeof(FSP_FSCTL_DIR_INFO) + bytes);
+            fill_file_info(metadata, &dir_info->FileInfo);
+            std::memcpy(dir_info->FileNameBuf, name.data(), bytes);
+            return STATUS_SUCCESS;
+        }
+        catch (const std::exception& error) { return map_exception(error); }
+    }
+
+    FSP_FILE_SYSTEM_INTERFACE make_interface()
+    {
+        FSP_FILE_SYSTEM_INTERFACE interface{};
+        interface.GetVolumeInfo = get_volume_info;
+        interface.SetVolumeLabel = set_volume_label;
+        interface.GetSecurityByName = get_security_by_name;
+        interface.Create = create_remote;
+        interface.Open = open_remote;
+        interface.Overwrite = overwrite_remote;
+        interface.Cleanup = cleanup_remote;
+        interface.Close = close_remote;
+        interface.Read = read_remote;
+        interface.Write = write_remote;
+        interface.Flush = flush_remote;
+        interface.GetFileInfo = get_file_info;
+        interface.SetBasicInfo = set_basic_info_remote;
+        interface.SetFileSize = set_file_size_remote;
+        interface.CanDelete = can_delete_remote;
+        interface.Rename = rename_remote;
+        interface.GetSecurity = get_security;
+        interface.SetSecurity = set_security_readonly;
+        interface.ReadDirectory = read_directory;
+        interface.GetDirInfoByName = get_dir_info_by_name;
+        return interface;
+    }
+}
+
+namespace
+{
+    struct MountConfig
+    {
+        std::string host;
+        std::uint16_t port{};
+        std::wstring mount_point;
+        bool writable{};
+        std::wstring stop_event_name;
+        std::unique_ptr<MountState> state;
+        std::unique_ptr<FSP_FILE_SYSTEM_INTERFACE> interface;
+        FSP_FILE_SYSTEM* file_system{};
+    };
+
+    NTSTATUS service_start(FSP_SERVICE* service, ULONG, PWSTR*)
+    {
+        trace_callback("ServiceStart");
+        auto* config = static_cast<MountConfig*>(service->UserContext);
+        try
+        {
+            config->state = std::make_unique<MountState>(config->host.c_str(), config->port, config->writable);
+            config->interface = std::make_unique<FSP_FILE_SYSTEM_INTERFACE>(make_interface());
+
+            FSP_FSCTL_VOLUME_PARAMS params{};
+            params.Version = sizeof(params);
+            params.SectorSize = 512;
+            params.SectorsPerAllocationUnit = 8;
+            params.MaxComponentLength = 255;
+            params.VolumeSerialNumber = 0x5341564c;
+            FILETIME volume_creation_time{};
+            GetSystemTimeAsFileTime(&volume_creation_time);
+            params.VolumeCreationTime =
+                (static_cast<UINT64>(volume_creation_time.dwHighDateTime) << 32) |
+                volume_creation_time.dwLowDateTime;
+            params.FileInfoTimeout = 1000;
+            params.CaseSensitiveSearch = 0;
+            params.CasePreservedNames = 1;
+            params.UnicodeOnDisk = 1;
+            params.PersistentAcls = 0;
+            params.FlushAndPurgeOnCleanup = 1;
+            params.UmFileContextIsUserContext2 = 1;
+            params.AllowOpenInKernelMode = config->writable ? 0 : 1;
+            wcscpy_s(params.FileSystemName, std::size(params.FileSystemName), L"-SavLink");
+
+            PWSTR device_path = const_cast<PWSTR>(L"" FSP_FSCTL_DISK_DEVICE_NAME);
+            NTSTATUS status = FspFileSystemCreate(device_path, &params,
+                config->interface.get(), &config->file_system);
+            if (!NT_SUCCESS(status)) return status;
+            trace_callback("FspFileSystemCreate:success");
+            debug_log_handle = CreateFileW(
+                L"winfsp-live-debug.log",
+                FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (debug_log_handle != INVALID_HANDLE_VALUE)
+            {
+                FspDebugLogSetHandle(debug_log_handle);
+                FspFileSystemSetDebugLog(config->file_system, 0xffffffff);
+            }
+            config->file_system->UserContext = config->state.get();
+            status = FspFileSystemSetMountPoint(config->file_system,
+                const_cast<PWSTR>(config->mount_point.c_str()));
+            if (!NT_SUCCESS(status)) return status;
+            trace_callback("SetMountPoint:success");
+
+            status = FspFileSystemStartDispatcher(config->file_system, 0);
+            if (!NT_SUCCESS(status)) return status;
+            trace_callback("StartDispatcher:success");
+            NTSTATUS dispatcher_result = STATUS_SUCCESS;
+            FspFileSystemGetDispatcherResult(config->file_system, &dispatcher_result);
+            FspDebugLog("SavLink dispatcher: threads=%lu result=%08lx",
+                config->file_system->DispatcherThreadCount, dispatcher_result);
+            FspDebugLog("SavLink interface: present=%u GetVolumeInfo=%u Create=%u Open=%u",
+                config->file_system->Interface != nullptr,
+                config->file_system->Interface && config->file_system->Interface->GetVolumeInfo != nullptr,
+                config->file_system->Interface && config->file_system->Interface->Create != nullptr,
+                config->file_system->Interface && config->file_system->Interface->Open != nullptr);
+            trace_callback((std::string("DispatcherThreads=") +
+                std::to_string(config->file_system->DispatcherThreadCount)).c_str());
+            trace_callback(config->file_system->Interface ? "InterfacePointer:present" : "InterfacePointer:null");
+            trace_callback(config->file_system->Interface && config->file_system->Interface->Create
+                ? "CreateCallback:present" : "CreateCallback:null");
+            if (debug_log_handle == INVALID_HANDLE_VALUE)
+                trace_callback((std::string("DebugLogCreateError=") +
+                    std::to_string(GetLastError())).c_str());
+
+            std::cout << "SavLink " << (config->writable ? "writable" : "read-only")
+                      << " remote share mounted at "
+                      << utf8(const_cast<PWSTR>(config->mount_point.c_str())) << ":\n";
+            std::cout << "Authenticated peer: " << config->host << "\n";
+            std::cout << "Press ENTER to unmount safely.\n" << std::flush;
+            if (!config->stop_event_name.empty())
+            {
+                const auto event_name = config->stop_event_name;
+                std::thread([service, event_name]
+                {
+                    HANDLE stop_event = OpenEventW(SYNCHRONIZE, FALSE, event_name.c_str());
+                    if (stop_event)
+                    {
+                        WaitForSingleObject(stop_event, INFINITE);
+                        CloseHandle(stop_event);
+                        FspServiceStop(service);
+                    }
+                }).detach();
+            }
+            else if (FspServiceIsInteractive())
+            {
+                std::thread([service]
+                {
+                    std::string line;
+                    std::getline(std::cin, line);
+                    FspServiceStop(service);
+                }).detach();
+            }
+            return STATUS_SUCCESS;
+        }
+        catch (const std::exception& error)
+        {
+            trace_callback((std::string("ServiceStartError: ") + error.what()).c_str());
+            return STATUS_UNSUCCESSFUL;
+        }
+    }
+
+    NTSTATUS service_stop(FSP_SERVICE* service)
+    {
+        auto* config = static_cast<MountConfig*>(service->UserContext);
+        if (config->file_system)
+        {
+            FspFileSystemStopDispatcher(config->file_system);
+            FspFileSystemRemoveMountPoint(config->file_system);
+            FspFileSystemDelete(config->file_system);
+            config->file_system = nullptr;
+        }
+        config->interface.reset();
+        config->state.reset();
+        if (debug_log_handle != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(debug_log_handle);
+            debug_log_handle = INVALID_HANDLE_VALUE;
+        }
+        return STATUS_SUCCESS;
+    }
+}
+
+namespace savlink::winfsp
+{
+    void run_remote_mount(const char* host, std::uint16_t port,
+                          const std::wstring& mount_point, bool writable,
+                          const std::wstring& stop_event_name)
+    {
+        const auto load_status = FspLoad(0);
+        if (!NT_SUCCESS(load_status))
+            throw std::runtime_error("Could not load WinFsp runtime: " + std::to_string(load_status));
+
+        MountConfig config;
+        config.host = host;
+        config.port = port;
+        config.mount_point = mount_point;
+        config.writable = writable;
+        config.stop_event_name = stop_event_name;
+        // Each mounted drive runs in its own worker process and therefore needs
+        // a distinct WinFsp service identity for independent lifecycle control.
+        std::wstring service_name=L"SavLink-";
+        if(!mount_point.empty()) service_name.push_back(mount_point.front());
+        const ULONG exit_code = FspServiceRunEx(
+            service_name.data(), service_start, service_stop, nullptr, &config);
+        if (exit_code != ERROR_SUCCESS)
+            throw std::runtime_error("WinFsp service host exited with code " + std::to_string(exit_code));
+    }
+}
