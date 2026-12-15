@@ -118,4 +118,4 @@ SavLink is intended for trusted local peers, but it is still under development. 
 
 ## License
 
-No license has been declared yet. Until a license is added, normal copyright restrictions apply to reuse and redistribution.
+This project is licensed under the [MIT License](LICENSE).
