@@ -115,7 +115,7 @@ namespace
             candidate.name = interface.name;
             candidate.address_text = interface.ipv4_address;
 
-            if (inet_pton(AF_INET, candidate.address_text.c_str(), &candidate.address) == 1)
+            if (inet_pton(AF_INET, candidate.address_text.c_str(), &candidate.address) == 1)e
                 result.push_back(std::move(candidate));
         }
 

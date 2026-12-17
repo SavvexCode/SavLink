@@ -1,30 +1,21 @@
 package mw.savlink.android;
 
 import android.app.Activity;
+import android.animation.ValueAnimator;
 import android.app.AlertDialog;
-import android.content.Intent;
-import android.content.BroadcastReceiver;
-import android.content.Context;
-import android.content.IntentFilter;
-import android.content.ClipData;
-import android.content.ClipboardManager;
-import android.content.SharedPreferences;
-import android.graphics.Color;
-import android.graphics.Typeface;
+import android.content.*;
+import android.content.res.ColorStateList;
+import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
-import android.os.Bundle;
 import android.os.Build;
+import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.Button;
-import android.widget.CompoundButton;
-import android.widget.LinearLayout;
-import android.widget.ScrollView;
-import android.widget.TextView;
-import android.widget.Toast;
-import android.widget.Switch;
+import android.view.animation.AlphaAnimation;
+import android.view.animation.Animation;
+import android.widget.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -34,10 +25,19 @@ public final class MainActivity extends Activity {
     private static final int PICK_FOLDER=41;
     private static final String GROUP="239.255.42.99";
     private static final int PORT=45821;
-    private static final int BG=0xff090e18, PANEL=0xff111b2b, PANEL2=0xff162338;
-    private static final int TEXT=0xfff1f5fb, MUTED=0xff91a1b8, BLUE=0xff69a8ff, GREEN=0xff55d6a0;
-    private final Map<String,String> peers=new LinkedHashMap<>();
+    private static final int BG=0xff101714, PANEL=0xff19231f, PANEL2=0xff26352e;
+    private static final int TEXT=0xffc8d9cf, MUTED=0xff91a69a, BLUE=0xff72d9bd;
+    private static final int GREEN=0xffa8e36b, BORDER=0xff2d3b34;
+
+    private final Map<String,PeerInfo> peers=new LinkedHashMap<>();
+    private LinearLayout deviceGroups;
+    private final Set<String> renderedPeerIds=new HashSet<>();
+    private final android.os.Handler deviceUiHandler=new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable deviceRefresh=new Runnable(){@Override public void run(){refreshDeviceGroups();if(running)deviceUiHandler.postDelayed(this,1800);}};
     private final List<Uri> selectedTrees=new ArrayList<>();
+    private LinearLayout pageContent, bottomNav;
+    private View discoveryIndicator;
+    private SignalPulseView pairingIndicator;
     private TextView folderView,statusView,peersView,pairView,shareView,deviceView,heroStatus;
     private Button discoverButton,shareButton,pairButton;
     private Switch autoShareSwitch;
@@ -48,15 +48,17 @@ public final class MainActivity extends Activity {
     private String deviceId;
     private AndroidIdentity identity;
     private boolean shareRequested;
+    private String currentTab="Devices";
+    private static final String PREF_AUTO_DISCOVERY="auto_discovery";
+
     private final BroadcastReceiver shareStatusReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             String message=intent.getStringExtra(SavLinkShareService.EXTRA_STATUS);
             if(message==null)return;
             if(shareView!=null)shareView.setText(message);
-            if(heroStatus!=null) heroStatus.setText(message.startsWith("Phone share server listening") ? "Sharing is active" : message);
+            if(heroStatus!=null) heroStatus.setText(message.startsWith("Phone share server listening") ? "Your phone is sharing" : message);
             if(message.startsWith("Phone share server listening on port")) beginDiscoveryWhenReady();
-            if(message.startsWith("Share server stopped") ||
-               message.startsWith("Sharing failed") ||
+            if(message.startsWith("Share server stopped") || message.startsWith("Sharing failed") ||
                message.startsWith("Sharing not started")) {
                 shareRequested=false;
                 if(shareButton!=null)shareButton.setText("Start sharing");
@@ -67,213 +69,630 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().setStatusBarColor(BG);
-        getWindow().setNavigationBarColor(BG);
+        getWindow().setNavigationBarColor(0xff0c120f);
         getWindow().getDecorView().setSystemUiVisibility(0);
         SharedPreferences prefs=getSharedPreferences("savlink",MODE_PRIVATE);
         try { identity=new AndroidIdentity(this); deviceId=identity.id(); }
         catch(Exception e) { deviceId=prefs.getString("device_id","Unavailable"); }
 
+        LinearLayout root=new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+        pageContent=new LinearLayout(this);
+        pageContent.setOrientation(LinearLayout.VERTICAL);
+        pageContent.setPadding(dp(20),dp(16),dp(20),dp(24));
         ScrollView scroll=new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(BG);
-        LinearLayout page=new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(dp(20),dp(20),dp(20),dp(30));
-        scroll.addView(page);
-
-        LinearLayout brand=new LinearLayout(this);
-        brand.setGravity(Gravity.CENTER_VERTICAL);
-        brand.setOrientation(LinearLayout.HORIZONTAL);
-        TextView mark=text("S",23,Color.WHITE,true);
-        mark.setGravity(Gravity.CENTER);
-        mark.setBackground(round(BLUE,dp(15)));
-        brand.addView(mark,new LinearLayout.LayoutParams(dp(48),dp(48)));
-        LinearLayout brandWords=new LinearLayout(this);
-        brandWords.setOrientation(LinearLayout.VERTICAL);
-        brandWords.setPadding(dp(13),0,0,0);
-        brandWords.addView(text("SAVLINK",19,TEXT,true));
-        brandWords.addView(text("YOUR STORAGE. YOUR NETWORK.",10,MUTED,true));
-        brand.addView(brandWords,new LinearLayout.LayoutParams(0,-2,1));
-        TextView version=text("ANDROID 0.3",10,BLUE,true);
-        version.setPadding(dp(10),dp(7),dp(10),dp(7));
-        version.setBackground(round(0xff172b46,dp(20)));
-        brand.addView(version);
-        page.addView(brand);
-        addSpace(page,dp(25));
-
-        page.addView(text("Your devices,\none connected space.",29,TEXT,true));
-        addSpace(page,dp(7));
-        page.addView(text("Share folders from this phone with your Windows PC over your local network.",14,MUTED,false));
-        addSpace(page,dp(18));
-
-        LinearLayout hero=card(page);
-        TextView eyebrow=text("PHONE STATUS",10,BLUE,true);
-        hero.addView(eyebrow);
-        heroStatus=text("Ready — choose folders to share",18,TEXT,true);
-        heroStatus.setPadding(0,dp(8),0,dp(7));
-        hero.addView(heroStatus);
-        deviceView=text("DEVICE  "+deviceId,10,MUTED,false);
-        deviceView.setTextIsSelectable(true);
-        hero.addView(deviceView);
-        addSpace(page,dp(22));
-
-        sectionHeading(page,"Shared folders","Choose exactly what your PC can access.");
-        LinearLayout folders=card(page);
-        folderView=text("No folders selected yet",13,MUTED,false);
-        folderView.setPadding(0,0,0,dp(13));
-        folders.addView(folderView);
-        LinearLayout folderActions=horizontal();
-        Button choose=actionButton("＋  Add folder",true);
-        Button manage=actionButton("Manage",false);
-        folderActions.addView(choose,new LinearLayout.LayoutParams(0,dp(48),1));
-        LinearLayout.LayoutParams manageParams=new LinearLayout.LayoutParams(0,dp(48),1);
-        manageParams.leftMargin=dp(9);
-        folderActions.addView(manage,manageParams);
-        folders.addView(folderActions);
-        choose.setOnClickListener(v -> {
-            Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-            startActivityForResult(i,PICK_FOLDER);
-        });
-        manage.setOnClickListener(v -> manageFolders());
-        addSpace(page,dp(12));
-
-        LinearLayout autoCard=card(page);
-        LinearLayout autoRow=horizontal();
-        LinearLayout autoWords=new LinearLayout(this);
-        autoWords.setOrientation(LinearLayout.VERTICAL);
-        autoWords.addView(text("Auto-start sharing",15,TEXT,true));
-        autoWords.addView(text("Start the share service when SavLink opens.",12,MUTED,false));
-        autoRow.addView(autoWords,new LinearLayout.LayoutParams(0,-2,1));
-        autoShareSwitch=new Switch(this);
-        autoShareSwitch.setButtonTintList(android.content.res.ColorStateList.valueOf(BLUE));
-        autoShareSwitch.setChecked(prefs.getBoolean("auto_share",false));
-        autoRow.addView(autoShareSwitch);
-        autoCard.addView(autoRow);
-        autoShareSwitch.setOnCheckedChangeListener((view,enabled)->{
-            prefs.edit().putBoolean("auto_share",enabled).apply();
-            if(enabled) startShareServer(); else stopShareServer();
-        });
-        addSpace(page,dp(22));
-
-        sectionHeading(page,"Nearby devices","Discover SavLink devices on this network.");
-        LinearLayout discovery=card(page);
-        statusView=text("Discovery is starting…",13,MUTED,false);
-        discovery.addView(statusView);
-        peersView=text("No other devices found yet.",13,TEXT,false);
-        peersView.setPadding(0,dp(9),0,dp(12));
-        discovery.addView(peersView);
-        discoverButton=actionButton("Stop discovery",false);
-        discovery.addView(discoverButton,new LinearLayout.LayoutParams(-1,dp(46)));
-        discoverButton.setOnClickListener(v -> { if(running)stopDiscovery();else startDiscovery(); });
-        addSpace(page,dp(22));
-
-        sectionHeading(page,"Secure pairing","Approve your Windows PC before sharing anything.");
-        LinearLayout pairing=card(page);
-        pairView=text("Not paired yet",13,MUTED,false);
-        pairing.addView(pairView);
-        pairButton=actionButton("Pair with Windows PC",true);
-        LinearLayout.LayoutParams pairParams=new LinearLayout.LayoutParams(-1,dp(48));
-        pairParams.topMargin=dp(12);
-        pairing.addView(pairButton,pairParams);
-        pairButton.setOnClickListener(v -> {
-            if(identity==null) { pairView.setText("Device identity could not be initialized"); return; }
-            pairButton.setEnabled(false);
-            SavLinkPairing.listen(this,identity,(name,id,fp,result) -> new AlertDialog.Builder(this)
-                .setTitle("Trust this computer?")
-                .setMessage(name+"\nDevice ID: "+id+"\n\nSHA-256 fingerprint:\n"+fp+
-                    "\n\nOnly approve if this is your own Windows PC.")
-                .setPositiveButton("Trust PC",(dialog,which)->result.accept(true))
-                .setNegativeButton("Reject",(dialog,which)->result.accept(false))
-                .setOnCancelListener(dialog->result.accept(false)).show(),
-                message -> runOnUiThread(()->{
-                    pairView.setText(message);
-                    if(message.startsWith("Pairing completed")||message.startsWith("Pairing stopped")) pairButton.setEnabled(true);
-                }));
-        });
-        addSpace(page,dp(22));
-
-        sectionHeading(page,"Phone sharing","Keep the service running while your PC accesses files.");
-        LinearLayout sharing=card(page);
-        shareView=text("Share server stopped",13,MUTED,false);
-        sharing.addView(shareView);
-        shareButton=actionButton("Start sharing",true);
-        LinearLayout.LayoutParams shareParams=new LinearLayout.LayoutParams(-1,dp(50));
-        shareParams.topMargin=dp(12);
-        sharing.addView(shareButton,shareParams);
-        shareButton.setOnClickListener(v -> { if(shareRequested) stopShareServer(); else startShareServer(); });
-        Button copyError=actionButton("Copy diagnostic status",false);
-        LinearLayout.LayoutParams copyParams=new LinearLayout.LayoutParams(-1,dp(44));
-        copyParams.topMargin=dp(8);
-        sharing.addView(copyError,copyParams);
-        copyError.setOnClickListener(v -> {
-            String diagnostic=shareView.getText().toString();
-            ClipboardManager clipboard=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
-            clipboard.setPrimaryClip(ClipData.newPlainText("SavLink share diagnostic",diagnostic));
-            Toast.makeText(this,"Status copied. Paste it into the chat.",Toast.LENGTH_SHORT).show();
-        });
-
-        addSpace(page,dp(24));
-        TextView footer=text("PRIVATE BY DESIGN  •  LOCAL NETWORK ONLY\nFolder access is granted by you. New computers must be approved.",11,MUTED,false);
-        footer.setGravity(Gravity.CENTER);
-        page.addView(footer);
-        setContentView(scroll);
+        scroll.setClipToPadding(false);
+        scroll.addView(pageContent);
+        root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        bottomNav=new LinearLayout(this);
+        bottomNav.setOrientation(LinearLayout.HORIZONTAL);
+        bottomNav.setGravity(Gravity.CENTER);
+        bottomNav.setPadding(dp(10),dp(7),dp(10),dp(7));
+        bottomNav.setBackgroundColor(0xff0c120f);
+        root.addView(bottomNav,new LinearLayout.LayoutParams(-1,dp(66)));
+        setContentView(root);
 
         IntentFilter shareFilter=new IntentFilter(SavLinkShareService.ACTION_STATUS);
         if(Build.VERSION.SDK_INT>=33) registerReceiver(shareStatusReceiver,shareFilter,Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(shareStatusReceiver,shareFilter);
+
         loadSavedFolders(prefs);
-        refreshFolderView();
         shareRequested=prefs.getBoolean("sharing_enabled",false);
+        renderTab("Devices");
         if(shareRequested) {
-            shareButton.setText("Stop sharing");
-            shareView.setText("Background sharing service enabled");
-            heroStatus.setText("Restoring phone sharing…");
             Intent service=new Intent(this,SavLinkShareService.class).setAction(SavLinkShareService.ACTION_START);
             if(Build.VERSION.SDK_INT>=26) startForegroundService(service); else startService(service);
-            startDiscovery();
-        } else if(autoShareSwitch.isChecked()) {
+            if(prefs.getBoolean(PREF_AUTO_DISCOVERY,true)) startDiscovery();
+        } else if(prefs.getBoolean("auto_share",false) && !selectedTrees.isEmpty()) {
             waitForShareBeforeDiscovery=true;
             startShareServer();
-        } else startDiscovery();
+        } else if(prefs.getBoolean(PREF_AUTO_DISCOVERY,true)) startDiscovery();
+    }
+
+    private void renderTab(String tab) {
+        currentTab=tab;
+        pageContent.animate().cancel();
+        pageContent.setAlpha(0f);
+        pageContent.setTranslationY(dp(7));
+        pageContent.removeAllViews();
+        bottomNav.removeAllViews();
+        addHeader(pageContent);
+        switch(tab) {
+            case "Storage": buildStoragePage(pageContent); break;
+            case "Transfers": buildTransfersPage(pageContent); break;
+            case "Settings": buildSettingsPage(pageContent); break;
+            case "About": buildAboutPage(pageContent); break;
+            default: buildDevicesPage(pageContent); break;
+        }
+        addBottomItem("Devices","⌂",tab.equals("Devices"));
+        addBottomItem("Storage","▤",tab.equals("Storage"));
+        addBottomItem("Transfers","⇄",tab.equals("Transfers"));
+        addBottomItem("Settings","⚙",tab.equals("Settings")||tab.equals("About"));
+        pageContent.animate().alpha(1f).translationY(0f).setDuration(190).start();
+    }
+
+    private void addHeader(LinearLayout parent) {
+        LinearLayout header=row();
+        BrandMark mark=new BrandMark(this);
+        header.addView(mark,new LinearLayout.LayoutParams(dp(42),dp(42)));
+        LinearLayout words=column();
+        words.setPadding(dp(10),0,0,0);
+        words.addView(label("SavLink",19,TEXT,true));
+        words.addView(label("YOUR STORAGE. YOUR NETWORK.",9,MUTED,true));
+        header.addView(words,new LinearLayout.LayoutParams(0,-2,1));
+        TextView version=label("0.4.0",10,MUTED,true);
+        header.addView(version);
+        parent.addView(header);
+        space(parent,dp(30));
+    }
+
+    private void buildDevicesPage(LinearLayout page) {
+        page.addView(label("Devices",30,TEXT,true));
+        space(page,dp(5));
+        page.addView(label("Your devices, connected.",14,MUTED,false));
+        space(page,dp(27));
+
+        page.addView(label("THIS PHONE",10,BLUE,true));
+        space(page,dp(9));
+        LinearLayout identity=row();
+        BrandMark mark=new BrandMark(this);
+        identity.addView(mark,new LinearLayout.LayoutParams(dp(42),dp(42)));
+        LinearLayout details=column();
+        details.setPadding(dp(13),0,0,0);
+        details.addView(label("This device",16,TEXT,true));
+        details.addView(label("ID  "+shortId(deviceId),11,MUTED,false));
+        identity.addView(details,new LinearLayout.LayoutParams(0,-2,1));
+        TextView state=label(shareRequested?"SHARING":"NOT SHARING",9,shareRequested?GREEN:MUTED,true);
+        identity.addView(state);
+        page.addView(identity);
+        space(page,dp(18));
+        separator(page);
+        space(page,dp(20));
+
+        LinearLayout nearbyHead=row();
+        nearbyHead.addView(label("Nearby devices",20,TEXT,true),new LinearLayout.LayoutParams(0,-2,1));
+        SignalPulseView signal=new SignalPulseView(this);
+        signal.setActive(running);
+        nearbyHead.addView(signal,new LinearLayout.LayoutParams(dp(34),dp(28)));
+        discoveryIndicator=signal;
+        page.addView(nearbyHead);
+        space(page,dp(5));
+        page.addView(label("Devices available on your local network.",12,MUTED,false));
+        space(page,dp(13));
+        deviceGroups=column();
+        page.addView(deviceGroups);
+        refreshDeviceGroups();
+        if(running) animateDiscoveryIndicator();
+        statusView=label(running?"Searching your local network…":"Discovery is paused",11,MUTED,false);
+        LinearLayout.LayoutParams statusp=new LinearLayout.LayoutParams(-1,-2);
+        statusp.topMargin=dp(10);
+        page.addView(statusView,statusp);
+        discoverButton=button(running?"Stop discovery":"Start discovery",true);
+        LinearLayout.LayoutParams dbp=new LinearLayout.LayoutParams(dp(178),dp(42));
+        dbp.topMargin=dp(14);
+        page.addView(discoverButton,dbp);
+        discoverButton.setOnClickListener(v->{if(running)stopDiscovery();else startDiscovery();});
+        space(page,dp(20));
+        separator(page);
+        space(page,dp(20));
+
+        LinearLayout pairingHead=row();
+        pairingHead.addView(label("Secure pairing",20,TEXT,true),new LinearLayout.LayoutParams(0,-2,1));
+        pairingIndicator=new SignalPulseView(this);
+        pairingHead.addView(pairingIndicator,new LinearLayout.LayoutParams(dp(34),dp(28)));
+        page.addView(pairingHead);
+        space(page,dp(5));
+        page.addView(label("Approve another device before it can access shared folders.",12,MUTED,false));
+        pairView=label("No pairing request is currently active.",13,MUTED,false);
+        LinearLayout.LayoutParams pairp=new LinearLayout.LayoutParams(-1,-2);
+        pairp.topMargin=dp(13);
+        page.addView(pairView,pairp);
+        pairButton=button("Listen for pairing request",false);
+        LinearLayout.LayoutParams pbp=new LinearLayout.LayoutParams(dp(218),dp(42));
+        pbp.topMargin=dp(10);
+        page.addView(pairButton,pbp);
+        pairButton.setOnClickListener(v->startPairing());
+        space(page,dp(22));
+        TextView note=label("Your network. Your devices. Your choice.",11,MUTED,false);
+        note.setGravity(Gravity.CENTER);
+        page.addView(note);
+    }
+
+    private void buildStoragePage(LinearLayout page) {
+        page.addView(label("Storage",30,TEXT,true));
+        space(page,dp(5));
+        page.addView(label("Choose what this phone makes available to trusted devices.",14,MUTED,false));
+        space(page,dp(27));
+        LinearLayout heading=row();
+        heading.addView(label("Shared folders",20,TEXT,true),new LinearLayout.LayoutParams(0,-2,1));
+        heading.addView(label(selectedTrees.size()+" selected",11,BLUE,true));
+        page.addView(heading);
+        space(page,dp(6));
+        page.addView(label("Only folders you select can be accessed through SavLink.",12,MUTED,false));
+        space(page,dp(17));
+        folderView=label(folderSummary(),14,TEXT,false);
+        folderView.setPadding(dp(2),dp(4),dp(2),dp(4));
+        page.addView(folderView);
+        space(page,dp(17));
+        separator(page);
+        space(page,dp(15));
+        Button add=button("＋  Add folder",true);
+        page.addView(add,new LinearLayout.LayoutParams(dp(154),dp(42)));
+        add.setOnClickListener(v->pickFolder());
+        Button manage=button("Manage selected folders",false);
+        LinearLayout.LayoutParams mp=new LinearLayout.LayoutParams(dp(202),dp(40));
+        mp.topMargin=dp(9);
+        page.addView(manage,mp);
+        manage.setOnClickListener(v->manageFolders());
+        space(page,dp(27));
+        page.addView(label("PHONE SHARING",10,BLUE,true));
+        space(page,dp(8));
+        shareView=label(shareRequested?"Sharing service is running or starting.":"Sharing is currently stopped.",13,MUTED,false);
+        page.addView(shareView);
+        shareButton=button(shareRequested?"Stop sharing":"Start sharing",true);
+        LinearLayout.LayoutParams sbp=new LinearLayout.LayoutParams(dp(158),dp(42));
+        sbp.topMargin=dp(12);
+        page.addView(shareButton,sbp);
+        shareButton.setOnClickListener(v->{if(shareRequested)stopShareServer();else startShareServer();});
+        space(page,dp(17));
+        page.addView(label("Folder permissions are managed by Android. Removing a folder here does not delete its contents.",11,MUTED,false));
+    }
+
+    private void buildTransfersPage(LinearLayout page) {
+        page.addView(label("Transfers",30,TEXT,true));
+        space(page,dp(5));
+        page.addView(label("File activity across your connected devices.",14,MUTED,false));
+        space(page,dp(35));
+        TextView glyph=label("⇄",42,BLUE,true);
+        glyph.setGravity(Gravity.CENTER);
+        page.addView(glyph,new LinearLayout.LayoutParams(-1,dp(65)));
+        space(page,dp(14));
+        TextView title=label("Transfer history",19,TEXT,true);
+        title.setGravity(Gravity.CENTER);
+        page.addView(title);
+        space(page,dp(7));
+        TextView desc=label("A live transfer queue will appear here when transfer tracking is integrated into the Android app.",13,MUTED,false);
+        desc.setGravity(Gravity.CENTER);
+        page.addView(desc);
+        space(page,dp(28));
+        separator(page);
+        space(page,dp(16));
+        page.addView(label("Planned for this space",12,BLUE,true));
+        space(page,dp(8));
+        page.addView(label("Active transfers and progress\nCompleted and failed transfers\nFile sizes and transfer speeds\nCancellation controls where supported",13,MUTED,false));
+    }
+
+    private void buildAboutPage(LinearLayout page) {
+        page.addView(label("About SavLink",30,TEXT,true));
+        space(page,dp(6));
+        page.addView(label("Your storage. Your network.",14,MUTED,false));
+        space(page,dp(30));
+        LinearLayout brand=row();
+        brand.addView(new BrandMark(this),new LinearLayout.LayoutParams(dp(54),dp(54)));
+        LinearLayout name=column();
+        name.setPadding(dp(14),0,0,0);
+        name.addView(label("SavLink",23,TEXT,true));
+        name.addView(label("A SAVVEX CODE PRODUCT",10,BLUE,true));
+        brand.addView(name);
+        page.addView(brand);
+        space(page,dp(28));
+        page.addView(label("What is SavLink?",19,TEXT,true));
+        space(page,dp(8));
+        page.addView(label("SavLink is a local-network file access project designed to connect computers and Android phones, making selected folders available across your own devices.",14,MUTED,false));
+        space(page,dp(20));
+        separator(page);
+        space(page,dp(20));
+        page.addView(label("How it works",19,TEXT,true));
+        space(page,dp(8));
+        page.addView(label("Devices discover one another on the local network. You approve trusted peers, choose which folders to share, and use a secure connection to access shared files. The project is being developed for PC-to-PC, phone-to-PC and phone-to-phone workflows; support depends on platform integration and testing in each build. SavLink is designed around device-to-device communication rather than requiring a cloud storage account.",14,MUTED,false));
+        space(page,dp(20));
+        separator(page);
+        space(page,dp(20));
+        page.addView(label("Privacy by design",19,TEXT,true));
+        space(page,dp(8));
+        page.addView(label("You choose the folders that are shared and the devices you trust. Local-network access is the focus; sharing should never mean opening your entire device to everyone on the network.",14,MUTED,false));
+        space(page,dp(24));
+        page.addView(label("Savvex Code",19,TEXT,true));
+        space(page,dp(6));
+        page.addView(label("SavLink is part of the Savvex Code family of independent software products. Explore the projects, follow development and contribute through GitHub.",13,MUTED,false));
+        Button profile=button("Explore Savvex Code on GitHub  ↗",true);
+        LinearLayout.LayoutParams gp=new LinearLayout.LayoutParams(-1,dp(49));
+        gp.topMargin=dp(14);
+        page.addView(profile,gp);
+        profile.setOnClickListener(v->openUrl("https://github.com/SavvexCode"));
+        Button repo=button("View the SavLink repository",false);
+        LinearLayout.LayoutParams rp=new LinearLayout.LayoutParams(-1,dp(47));
+        rp.topMargin=dp(9);
+        page.addView(repo,rp);
+        repo.setOnClickListener(v->openUrl("https://github.com/SavvexCode/SavLink"));
+        space(page,dp(24));
+        TextView meta=label("SAVLINK FOR ANDROID  ·  VERSION 0.4.0",10,MUTED,true);
+        meta.setGravity(Gravity.CENTER);
+        page.addView(meta);
+    }
+
+    private void buildSettingsPage(LinearLayout page) {
+        page.addView(label("Settings",30,TEXT,true));
+        space(page,dp(5));
+        page.addView(label("Configure how SavLink behaves on this phone.",14,MUTED,false));
+        space(page,dp(30));
+
+        page.addView(label("STARTUP",10,BLUE,true));
+        space(page,dp(8));
+        addSetting(page,"Auto-start sharing","Start the phone sharing service when SavLink opens.",getSharedPreferences("savlink",MODE_PRIVATE).getBoolean("auto_share",false),enabled->{
+            getSharedPreferences("savlink",MODE_PRIVATE).edit().putBoolean("auto_share",enabled).apply();
+            if(enabled)startShareServer();else stopShareServer();
+        });
+        separator(page);
+        addSetting(page,"Discover devices on launch","Search for SavLink peers when the app opens.",getSharedPreferences("savlink",MODE_PRIVATE).getBoolean(PREF_AUTO_DISCOVERY,true),enabled->{
+            getSharedPreferences("savlink",MODE_PRIVATE).edit().putBoolean(PREF_AUTO_DISCOVERY,enabled).apply();
+            if(enabled&&!running)startDiscovery();
+            else if(!enabled&&running)stopDiscovery();
+        });
+        space(page,dp(25));
+        page.addView(label("NETWORK & SECURITY",10,BLUE,true));
+        space(page,dp(9));
+        page.addView(label("SavLink uses your local network to discover nearby peers. Secure pairing asks you to approve a device before it is trusted. Keep discovery enabled while you want nearby devices to appear.",13,MUTED,false));
+        space(page,dp(24));
+        separator(page);
+        space(page,dp(20));
+        page.addView(label("APP INFORMATION",10,BLUE,true));
+        space(page,dp(9));
+        page.addView(label("Version     0.4.0\nPlatform    Android\nDevice ID   "+shortId(deviceId),12,MUTED,false));
+        space(page,dp(22));
+        separator(page);
+        TextView about=label("About SavLink     ›",15,TEXT,true);
+        about.setPadding(0,dp(17),0,dp(17));
+        page.addView(about);
+        about.setOnClickListener(v->renderTab("About"));
+    }
+
+    private interface SettingChanged { void changed(boolean enabled); }
+    private void addSetting(LinearLayout page,String title,String description,boolean checked,SettingChanged callback) {
+        LinearLayout line=row();
+        LinearLayout copy=column();
+        copy.addView(label(title,15,TEXT,true));
+        TextView desc=label(description,11,MUTED,false);
+        LinearLayout.LayoutParams dp=new LinearLayout.LayoutParams(-1,-2);
+        dp.topMargin=dp(4);
+        copy.addView(desc,dp);
+        line.addView(copy,new LinearLayout.LayoutParams(0,-2,1));
+        Switch toggle=new Switch(this);
+        toggle.setButtonTintList(ColorStateList.valueOf(BLUE));
+        toggle.setChecked(checked);
+        line.addView(toggle);
+        page.addView(line);
+        toggle.setOnCheckedChangeListener((button,enabled)->callback.changed(enabled));
+        space(page,dp(16));
+    }
+
+    private void separator(LinearLayout parent) {
+        View line=new View(this);
+        line.setBackgroundColor(BORDER);
+        parent.addView(line,new LinearLayout.LayoutParams(-1,dp(1)));
+    }
+
+    private void animateDiscoveryIndicator() {
+        if(discoveryIndicator instanceof SignalPulseView)
+            ((SignalPulseView)discoveryIndicator).setActive(true);
+    }
+
+    private void refreshDeviceGroups() {
+        if(deviceGroups==null)return;
+        deviceGroups.removeAllViews();
+        Map<String,?> trusted=getSharedPreferences("savlink_trust",MODE_PRIVATE).getAll();
+        Set<String> trustedIds=new HashSet<>();
+        for(String key:trusted.keySet())
+            if(!key.endsWith("_fp")&&!key.endsWith("_name"))trustedIds.add(key);
+
+        long now=System.currentTimeMillis();
+        List<PeerInfo> nearby=new ArrayList<>();
+        synchronized(peers) {
+            Iterator<Map.Entry<String,PeerInfo>> it=peers.entrySet().iterator();
+            while(it.hasNext()) {
+                PeerInfo peer=it.next().getValue();
+                if(now-peer.lastSeen>8000)continue;
+                if(!trustedIds.contains(peer.id))nearby.add(peer);
+            }
+        }
+
+        addDeviceSection(deviceGroups,"TRUSTED DEVICES",
+            trustedIds.isEmpty()?"Devices you have approved will appear here.":"Your approved devices.");
+        if(trustedIds.isEmpty()) addEmptyDeviceLine(deviceGroups,"No trusted devices yet.");
+        else {
+            List<String> ids=new ArrayList<>(trustedIds);
+            Collections.sort(ids);
+            for(String id:ids) {
+                String name=(String)trusted.get(id+"_name");
+                if(name==null||name.trim().isEmpty())name="SavLink device";
+                PeerInfo seen;
+                synchronized(peers){seen=peers.get(id);}
+                boolean online=seen!=null&&now-seen.lastSeen<8000;
+                addDeviceRow(deviceGroups,id,name,online,
+                    online?"Online · "+seen.endpoint:"Offline · Last seen device",true);
+            }
+        }
+
+        space(deviceGroups,dp(22));
+        addDeviceSection(deviceGroups,"NEARBY DEVICES",
+            "Devices detected on this local network that are not trusted yet.");
+        if(nearby.isEmpty()) addEmptyDeviceLine(deviceGroups,"No new devices found. Keep discovery active.");
+        else for(PeerInfo peer:nearby)
+            addDeviceRow(deviceGroups,peer.id,peer.name,true,"New device · "+peer.endpoint,false);
+    }
+
+    private void addDeviceSection(LinearLayout parent,String heading,String subtitle) {
+        parent.addView(label(heading,10,BLUE,true));
+        TextView sub=label(subtitle,11,MUTED,false);
+        LinearLayout.LayoutParams sp=new LinearLayout.LayoutParams(-1,-2);
+        sp.topMargin=dp(5); sp.bottomMargin=dp(10);
+        parent.addView(sub,sp);
+    }
+
+    private void addEmptyDeviceLine(LinearLayout parent,String message) {
+        TextView empty=label(message,13,MUTED,false);
+        empty.setPadding(0,dp(5),0,dp(8));
+        parent.addView(empty);
+    }
+
+    private void addDeviceRow(LinearLayout parent,String id,String name,boolean online,
+                              String detail,boolean trusted) {
+        LinearLayout row=row();
+        row.setPadding(0,dp(11),0,dp(11));
+        DeviceDot dot=new DeviceDot(this,online);
+        row.addView(dot,new LinearLayout.LayoutParams(dp(13),dp(13)));
+        LinearLayout copy=column();
+        copy.setPadding(dp(12),0,dp(8),0);
+        copy.addView(label(name,15,TEXT,true));
+        copy.addView(label(detail,10,online?GREEN:MUTED,false));
+        copy.addView(label("ID  "+shortId(id),9,MUTED,false));
+        row.addView(copy,new LinearLayout.LayoutParams(0,-2,1));
+        TextView state=label(trusted?(online?"TRUSTED":"OFFLINE"):"NEW",9,
+            online?GREEN:MUTED,true);
+        row.addView(state);
+        parent.addView(row);
+        if(!trusted && !renderedPeerIds.contains(id)) {
+            row.setAlpha(0f); row.setTranslationX(dp(12));
+            row.animate().alpha(1f).translationX(0f).setDuration(300).start();
+            renderedPeerIds.add(id);
+        }
+        View line=new View(this);line.setBackgroundColor(BORDER);
+        parent.addView(line,new LinearLayout.LayoutParams(-1,dp(1)));
+        if(!trusted) {
+            TextView action=label("Pair this device  →",11,BLUE,true);
+            action.setPadding(dp(25),dp(8),0,dp(8));
+            parent.addView(action);
+            action.setOnClickListener(v->{
+                if(pairView!=null)pairView.setText("Waiting for "+name+" to initiate secure pairing. Approve the fingerprint when it appears.");
+                startPairing();
+            });
+        }
+    }
+
+    private void addBottomItem(String name,String glyph,boolean selected) {
+        LinearLayout item=column();
+        item.setGravity(Gravity.CENTER);
+        item.setPadding(dp(2),dp(1),dp(2),dp(1));
+        TextView symbol=label(glyph,19,selected?GREEN:MUTED,true);
+        symbol.setGravity(Gravity.CENTER);
+        symbol.setBackground(round(selected?0xff26382f:0x00000000,dp(16)));
+        item.addView(symbol,new LinearLayout.LayoutParams(dp(48),dp(29)));
+        TextView caption=label(name,10,selected?BLUE:MUTED,selected);
+        caption.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(-1,-2);
+        cp.topMargin=dp(3);
+        item.addView(caption,cp);
+        bottomNav.addView(item,new LinearLayout.LayoutParams(0,-1,1));
+        item.setOnClickListener(v->renderTab(name));
+    }
+
+    private void startPairing() {
+        if(identity==null) { pairView.setText("Device identity could not be initialized"); return; }
+        pairButton.setEnabled(false);
+        if(pairingIndicator!=null)pairingIndicator.setActive(true);
+        SavLinkPairing.listen(this,identity,(name,id,fp,result)->new AlertDialog.Builder(this)
+            .setTitle("Trust this computer?")
+            .setMessage(name+"\nDevice ID: "+id+"\n\nSHA-256 fingerprint:\n"+fp+"\n\nOnly approve if this is your own device.")
+            .setPositiveButton("Trust device",(dialog,which)->result.accept(true))
+            .setNegativeButton("Reject",(dialog,which)->result.accept(false))
+            .setOnCancelListener(dialog->result.accept(false)).show(),
+            message->runOnUiThread(()->{
+                if(pairView!=null)pairView.setText(message);
+                if(message.startsWith("Paired with")||message.startsWith("Pairing stopped")) {
+                    if(pairButton!=null)pairButton.setEnabled(true);
+                    if(pairingIndicator!=null)pairingIndicator.setActive(false);
+                    refreshDeviceGroups();
+                }
+            }));
+        pairView.setText("Listening for a secure pairing request…");
+    }
+
+    private void pickFolder() {
+        Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(i,PICK_FOLDER);
+    }
+
+    private void openUrl(String url) {
+        try { startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(url))); }
+        catch(Exception e) { Toast.makeText(this,"Could not open link",Toast.LENGTH_SHORT).show(); }
+    }
+
+    private String shortId(String id) {
+        if(id==null)return "Unavailable";
+        return id.length()>16?id.substring(0,8)+"…"+id.substring(id.length()-6):id;
+    }
+
+    private String folderSummary() {
+        if(selectedTrees.isEmpty())return "No folders selected yet.";
+        StringBuilder b=new StringBuilder();
+        for(int i=0;i<selectedTrees.size();i++) {
+            if(i>0)b.append("\n");
+            b.append("▰  ").append(selectedTrees.get(i).getLastPathSegment());
+        }
+        return b.toString();
     }
 
     private int dp(int value) { return Math.round(value*getResources().getDisplayMetrics().density); }
     private GradientDrawable round(int color,int radius) {
         GradientDrawable d=new GradientDrawable(); d.setColor(color); d.setCornerRadius(radius); return d;
     }
-    private TextView text(String value,int size,int color,boolean bold) {
+    private TextView label(String value,int size,int color,boolean bold) {
         TextView t=new TextView(this); t.setText(value); t.setTextSize(size); t.setTextColor(color);
-        t.setTypeface(Typeface.create("sans-serif",bold?Typeface.BOLD:Typeface.NORMAL));
+        t.setTypeface(android.graphics.Typeface.create("sans-serif",bold?android.graphics.Typeface.BOLD:android.graphics.Typeface.NORMAL));
         t.setLineSpacing(dp(2),1f); return t;
     }
-    private LinearLayout card(LinearLayout parent) {
-        LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(17),dp(16),dp(17),dp(16));
-        box.setBackground(round(PANEL,dp(18)));
-        parent.addView(box,new LinearLayout.LayoutParams(-1,-2)); return box;
+    private LinearLayout column() { LinearLayout l=new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l; }
+    private LinearLayout row() { LinearLayout l=new LinearLayout(this); l.setOrientation(LinearLayout.HORIZONTAL); l.setGravity(Gravity.CENTER_VERTICAL); return l; }
+    private void section(LinearLayout parent,String title,String subtitle) {
+        parent.addView(label(title,17,TEXT,true));
+        TextView sub=label(subtitle,12,MUTED,false);
+        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2); p.topMargin=dp(4); p.bottomMargin=dp(10); parent.addView(sub,p);
     }
-    private LinearLayout horizontal() {
-        LinearLayout row=new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL); return row;
-    }
-    private void sectionHeading(LinearLayout parent,String title,String subtitle) {
-        parent.addView(text(title,18,TEXT,true));
-        TextView sub=text(subtitle,12,MUTED,false);
-        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);
-        p.topMargin=dp(3); p.bottomMargin=dp(10); parent.addView(sub,p);
-    }
-    private void addSpace(LinearLayout parent,int height) {
-        View v=new View(this); parent.addView(v,new LinearLayout.LayoutParams(1,height));
-    }
-    private Button actionButton(String label,boolean primary) {
-        Button b=new Button(this); b.setText(label); b.setAllCaps(false); b.setTextSize(14);
-        b.setTypeface(Typeface.create("sans-serif-medium",Typeface.BOLD));
-        b.setTextColor(primary?0xff071321:TEXT);
-        b.setBackground(round(primary?BLUE:PANEL2,dp(13)));
-        b.setPadding(dp(12),0,dp(12),0);
-        if(Build.VERSION.SDK_INT>=21) b.setStateListAnimator(null);
+    private void space(LinearLayout parent,int height) { View v=new View(this); parent.addView(v,new LinearLayout.LayoutParams(1,height)); }
+    private Button button(String title,boolean primary) {
+        Button b=new Button(this); b.setText(title); b.setAllCaps(false); b.setTextSize(13);
+        b.setTypeface(android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.BOLD));
+        b.setTextColor(primary?0xff061321:TEXT);
+        b.setBackground(round(primary?BLUE:PANEL2,dp(10)));
+        b.setPadding(dp(10),0,dp(10),0);
+        if(Build.VERSION.SDK_INT>=21)b.setStateListAnimator(null);
         return b;
+    }
+    private TextView pill(String value,int background,int foreground) {
+        TextView t=label(value,9,foreground,true); t.setPadding(dp(9),dp(6),dp(9),dp(6)); t.setBackground(round(background,dp(20))); return t;
+    }
+
+    private static final class PeerInfo {
+        final String id,name,endpoint; final long lastSeen;
+        PeerInfo(String id,String name,String endpoint,long lastSeen) {
+            this.id=id;this.name=name;this.endpoint=endpoint;this.lastSeen=lastSeen;
+        }
+    }
+
+    private final class DeviceDot extends View {
+        private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final boolean online;
+        private ValueAnimator animator;
+        private float phase=0f;
+        DeviceDot(Context c,boolean online) {
+            super(c);this.online=online;
+            if(online) {
+                animator=ValueAnimator.ofFloat(0f,1f);
+                animator.setDuration(1250);animator.setRepeatCount(ValueAnimator.INFINITE);
+                animator.addUpdateListener(a->{phase=(float)a.getAnimatedValue();invalidate();});
+                animator.start();
+            }
+        }
+        @Override protected void onDraw(Canvas canvas) {
+            float cx=getWidth()/2f,cy=getHeight()/2f,r=dp(4);
+            if(online) {
+                paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(dp(1));
+                paint.setColor(GREEN);paint.setAlpha((int)(100*(1f-phase)));
+                canvas.drawCircle(cx,cy,r+dp(2)+phase*dp(3),paint);
+            }
+            paint.setStyle(Paint.Style.FILL);paint.setColor(online?GREEN:MUTED);paint.setAlpha(255);
+            canvas.drawCircle(cx,cy,r,paint);
+        }
+        @Override protected void onDetachedFromWindow() {
+            if(animator!=null)animator.cancel();super.onDetachedFromWindow();
+        }
+    }
+
+    private final class SignalPulseView extends View {
+        private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+        private ValueAnimator animator;
+        private float phase=0f;
+        private boolean active=false;
+        SignalPulseView(Context c){super(c);}
+        void setActive(boolean value) {
+            active=value;
+            if(value&&animator==null) {
+                animator=ValueAnimator.ofFloat(0f,1f);animator.setDuration(1150);
+                animator.setRepeatCount(ValueAnimator.INFINITE);
+                animator.addUpdateListener(a->{phase=(float)a.getAnimatedValue();invalidate();});
+                animator.start();
+            } else if(!value&&animator!=null) {
+                animator.cancel();animator=null;phase=0f;invalidate();
+            }
+        }
+        @Override protected void onDraw(Canvas c) {
+            super.onDraw(c);
+            float cx=getWidth()/2f,cy=getHeight()/2f;
+            paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(getResources().getDisplayMetrics().density*1.6f);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            for(int i=0;i<2;i++) {
+                float f=(phase+i*0.5f)%1f;
+                paint.setColor(BLUE);paint.setAlpha(active?(int)(220*(1f-f)):90);
+                float radius=dp(4)+f*dp(10);
+                c.drawArc(cx-radius,cy-radius,cx+radius,cy+radius,-55,110,false,paint);
+            }
+            paint.setStyle(Paint.Style.FILL);paint.setColor(active?GREEN:MUTED);
+            c.drawCircle(cx,cy,getResources().getDisplayMetrics().density*2.2f,paint);
+        }
+        @Override protected void onDetachedFromWindow() {
+            if(animator!=null){animator.cancel();animator=null;}
+            super.onDetachedFromWindow();
+        }
+    }
+
+    private final class BrandMark extends View {
+        private final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
+        BrandMark(Context c) { super(c); }
+        @Override protected void onDraw(Canvas c) {
+            super.onDraw(c);
+            float side=Math.min(getWidth(),getHeight()), scale=side/48f;
+            c.save();
+            c.translate((getWidth()-side)/2f,(getHeight()-side)/2f);
+            c.scale(scale,scale);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(2.4f);
+            p.setStrokeCap(Paint.Cap.ROUND);
+            p.setStrokeJoin(Paint.Join.ROUND);
+            p.setColor(BLUE);
+            c.drawRoundRect(2,6,18,19,2.5f,2.5f,p);
+            c.drawLine(10,19,10,22,p);
+            c.drawLine(6,22,14,22,p);
+            c.drawRoundRect(30,6,46,19,2.5f,2.5f,p);
+            c.drawLine(38,19,38,22,p);
+            c.drawLine(34,22,42,22,p);
+            c.drawLine(18,12.5f,30,12.5f,p);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(GREEN);
+            c.drawCircle(24,12.5f,2.8f,p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setColor(BLUE);
+            c.drawLine(24,16,24,27,p);
+            c.drawRoundRect(17,27,31,46,3,3,p);
+            p.setStrokeWidth(1.7f);
+            c.drawLine(21,31,27,31,p);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(GREEN);
+            c.drawCircle(24,42,1.2f,p);
+            c.restore();
+        }
     }
 
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data) {
@@ -284,69 +703,66 @@ public final class MainActivity extends Activity {
         try {
             getContentResolver().takePersistableUriPermission(uri,flags);
             boolean exists=false;
-            for(Uri existing:selectedTrees) if(existing.equals(uri)) { exists=true; break; }
-            if(!exists) selectedTrees.add(uri);
+            for(Uri existing:selectedTrees)if(existing.equals(uri)){exists=true;break;}
+            if(!exists)selectedTrees.add(uri);
             saveFolders();
-            if(shareRequested) updateShareServiceFolders();
-            refreshFolderView();
-            if(autoShareSwitch!=null && autoShareSwitch.isChecked()) startShareServer();
-        } catch(SecurityException e) { folderView.setText("Folder permission error: "+e.getMessage()); }
+            if(shareRequested)updateShareServiceFolders();
+            renderTab(currentTab);
+            if(autoShareSwitch!=null&&autoShareSwitch.isChecked())startShareServer();
+        } catch(SecurityException e) { Toast.makeText(this,"Folder permission error: "+e.getMessage(),Toast.LENGTH_LONG).show(); }
     }
 
     private void loadSavedFolders(SharedPreferences prefs) {
         selectedTrees.clear();
         String json=prefs.getString("folder_uris",null);
         try {
-            if(json!=null) {
-                JSONArray array=new JSONArray(json);
-                for(int i=0;i<array.length();i++) selectedTrees.add(Uri.parse(array.getString(i)));
-            } else {
-                String legacy=prefs.getString("folder_uri",null);
-                if(legacy!=null) selectedTrees.add(Uri.parse(legacy));
-            }
-        } catch(Exception e) { folderView.setText("Saved folder list could not be read: "+e.getMessage()); }
+            if(json!=null) { JSONArray a=new JSONArray(json); for(int i=0;i<a.length();i++)selectedTrees.add(Uri.parse(a.getString(i))); }
+            else { String legacy=prefs.getString("folder_uri",null); if(legacy!=null)selectedTrees.add(Uri.parse(legacy)); }
+        } catch(Exception ignored) {}
     }
-
     private void saveFolders() {
-        JSONArray array=new JSONArray();
-        for(Uri uri:selectedTrees) array.put(uri.toString());
-        getSharedPreferences("savlink",MODE_PRIVATE).edit().putString("folder_uris",array.toString()).apply();
+        JSONArray a=new JSONArray(); for(Uri uri:selectedTrees)a.put(uri.toString());
+        getSharedPreferences("savlink",MODE_PRIVATE).edit().putString("folder_uris",a.toString()).apply();
     }
-
-    private void refreshFolderView() {
-        if(selectedTrees.isEmpty()) { folderView.setText("No folders selected yet"); return; }
-        StringBuilder value=new StringBuilder("SHARED ROOTS  ·  "+selectedTrees.size()+"\n");
-        for(int i=0;i<selectedTrees.size();i++)
-            value.append("  ").append(i+1).append("   ").append(selectedTrees.get(i).getLastPathSegment()).append("\n");
-        folderView.setText(value.toString());
-        folderView.setTextColor(TEXT);
-    }
-
     private void manageFolders() {
-        if(selectedTrees.isEmpty()) { Toast.makeText(this,"No folders to manage",Toast.LENGTH_SHORT).show(); return; }
+        if(selectedTrees.isEmpty()){Toast.makeText(this,"No folders to manage",Toast.LENGTH_SHORT).show();return;}
         String[] labels=new String[selectedTrees.size()];
-        for(int i=0;i<selectedTrees.size();i++) labels[i]=(i+1)+". "+selectedTrees.get(i).getLastPathSegment();
-        new AlertDialog.Builder(this).setTitle("Remove a shared folder")
-            .setItems(labels,(dialog,which)->{
-                selectedTrees.remove(which);
-                saveFolders();
-                if(shareRequested) updateShareServiceFolders();
-                refreshFolderView();
-                if(selectedTrees.isEmpty()) stopShareServer();
-            }).setNegativeButton("Close",null).show();
+        for(int i=0;i<selectedTrees.size();i++)labels[i]=(i+1)+". "+selectedTrees.get(i).getLastPathSegment();
+        new AlertDialog.Builder(this).setTitle("Remove a shared folder").setItems(labels,(dialog,which)->{
+            selectedTrees.remove(which); saveFolders(); if(shareRequested)updateShareServiceFolders();
+            renderTab(currentTab); if(selectedTrees.isEmpty())stopShareServer();
+        }).setNegativeButton("Close",null).show();
     }
 
     private void startDiscovery() {
         if(running)return;
-        running=true; discoverButton.setText("Stop discovery"); statusView.setText("Searching local network…");
-        WifiManager wifi=(WifiManager)getApplicationContext().getSystemService(WIFI_SERVICE);
-        lock=wifi.createMulticastLock("savlink-discovery"); lock.setReferenceCounted(false); lock.acquire();
+        running=true;
+        if(discoverButton!=null)discoverButton.setText("Stop discovery");
+        if(discoveryIndicator!=null) {
+            discoveryIndicator.setBackground(round(GREEN,dp(8)));
+            animateDiscoveryIndicator();
+        }
+        if(statusView!=null)statusView.setText("Searching local network…");
+        try {
+            WifiManager wifi=(WifiManager)getApplicationContext().getSystemService(WIFI_SERVICE);
+            if(wifi!=null) { lock=wifi.createMulticastLock("savlink-discovery"); lock.setReferenceCounted(false); lock.acquire(); }
+        } catch(Exception e) {
+            running=false;
+            if(discoveryIndicator instanceof SignalPulseView)
+                ((SignalPulseView)discoveryIndicator).setActive(false);
+            if(statusView!=null)statusView.setText("Multicast permission error: "+e.getMessage());
+            return;
+        }
+        deviceUiHandler.removeCallbacks(deviceRefresh);
+        deviceUiHandler.post(deviceRefresh);
         new Thread(this::discoveryLoop,"SavLink-Discovery").start();
     }
     private void stopDiscovery() {
-        running=false; if(socket!=null)socket.close();
+        running=false; deviceUiHandler.removeCallbacks(deviceRefresh); if(socket!=null)socket.close();
         if(lock!=null&&lock.isHeld())lock.release();
         if(discoverButton!=null)discoverButton.setText("Start discovery");
+        if(discoveryIndicator instanceof SignalPulseView)
+            ((SignalPulseView)discoveryIndicator).setActive(false);
         if(statusView!=null)statusView.setText("Discovery paused");
     }
     private void discoveryLoop() {
@@ -354,10 +770,11 @@ public final class MainActivity extends Activity {
             InetAddress group=InetAddress.getByName(GROUP);
             socket=new MulticastSocket(null); socket.setReuseAddress(true);
             socket.bind(new InetSocketAddress(PORT));
-            NetworkInterface nic=chooseInterface(); if(nic!=null)socket.setNetworkInterface(nic);
+            NetworkInterface nic=chooseInterface();
+            if(nic!=null)socket.setNetworkInterface(nic);
             socket.joinGroup(new InetSocketAddress(group,PORT),nic);
             byte[] receive=new byte[512];
-            runOnUiThread(()->statusView.setText("Listening for SavLink devices"));
+            runOnUiThread(()->{if(statusView!=null)statusView.setText("Listening for SavLink devices");});
             while(running&&!socket.isClosed()) {
                 try {
                     DatagramPacket packet=new DatagramPacket(receive,receive.length);
@@ -366,19 +783,22 @@ public final class MainActivity extends Activity {
                     String[] parts=msg.split("\\|",-1);
                     if(parts.length==4&&"SAVLINK/1".equals(parts[0])&&parts[1].length()==32&&!parts[1].equals(deviceId)) {
                         String endpoint=packet.getAddress().getHostAddress()+":"+parts[3];
-                        synchronized(peers){peers.put(parts[1],parts[2]+" — "+endpoint);}
-                        StringBuilder out=new StringBuilder();
-                        synchronized(peers){for(String peer:peers.values())out.append("•  ").append(peer).append("\n");}
-                        String value=out.toString(); runOnUiThread(()->peersView.setText(value));
+                        synchronized(peers){peers.put(parts[1],new PeerInfo(parts[1],parts[2],endpoint,System.currentTimeMillis()));}
+                        runOnUiThread(()->refreshDeviceGroups());
                     }
                 } catch(SocketTimeoutException ignored) {}
             }
-        } catch(Exception e) { if(running)runOnUiThread(()->statusView.setText("Discovery error: "+e.getMessage())); }
+        } catch(Exception e) { if(running)runOnUiThread(()->{if(statusView!=null)statusView.setText("Discovery unavailable on this network: "+e.getMessage());}); }
         finally {
             if(socket!=null){socket.close();socket=null;}
             if(lock!=null&&lock.isHeld())lock.release();
             running=false;
-            runOnUiThread(()->discoverButton.setText("Start discovery"));
+            deviceUiHandler.removeCallbacks(deviceRefresh);
+            runOnUiThread(()->{
+                if(discoverButton!=null)discoverButton.setText("Start discovery");
+                if(discoveryIndicator instanceof SignalPulseView)
+                    ((SignalPulseView)discoveryIndicator).setActive(false);
+            });
         }
     }
     private NetworkInterface chooseInterface() {
@@ -392,42 +812,34 @@ public final class MainActivity extends Activity {
         return null;
     }
     private void startShareServer() {
-        if(selectedTrees.isEmpty()) { shareView.setText("Add at least one folder before sharing"); beginDiscoveryWhenReady(); return; }
-        if(identity==null) { shareView.setText("Device identity unavailable"); beginDiscoveryWhenReady(); return; }
-        if(shareRequested) return;
+        if(selectedTrees.isEmpty()){if(shareView!=null)shareView.setText("Add at least one folder before sharing");beginDiscoveryWhenReady();return;}
+        if(identity==null){if(shareView!=null)shareView.setText("Device identity unavailable");beginDiscoveryWhenReady();return;}
+        if(shareRequested)return;
         shareRequested=true;
         getSharedPreferences("savlink",MODE_PRIVATE).edit().putBoolean("sharing_enabled",true).apply();
-        shareButton.setText("Stop sharing");
-        shareView.setText("Starting secure sharing service…");
-        heroStatus.setText("Starting phone sharing…");
+        if(shareButton!=null)shareButton.setText("Stop sharing");
+        if(shareView!=null)shareView.setText("Starting secure sharing service…");
+        if(heroStatus!=null)heroStatus.setText("Starting phone sharing…");
         Intent service=new Intent(this,SavLinkShareService.class).setAction(SavLinkShareService.ACTION_START);
-        if(Build.VERSION.SDK_INT>=26) startForegroundService(service); else startService(service);
+        if(Build.VERSION.SDK_INT>=26)startForegroundService(service);else startService(service);
     }
-
     private void updateShareServiceFolders() {
-        Intent update=new Intent(this,SavLinkShareService.class).setAction(SavLinkShareService.ACTION_UPDATE);
-        startService(update);
+        Intent update=new Intent(this,SavLinkShareService.class).setAction(SavLinkShareService.ACTION_UPDATE); startService(update);
     }
-
     private void beginDiscoveryWhenReady() {
-        if(waitForShareBeforeDiscovery) {
-            waitForShareBeforeDiscovery=false;
-            startDiscovery();
-        }
+        if(waitForShareBeforeDiscovery){waitForShareBeforeDiscovery=false;startDiscovery();}
     }
-
     private void stopShareServer() {
         shareRequested=false;
         getSharedPreferences("savlink",MODE_PRIVATE).edit().putBoolean("sharing_enabled",false).apply();
         stopService(new Intent(this,SavLinkShareService.class));
-        if(shareButton!=null) shareButton.setText("Start sharing");
-        if(shareView!=null) shareView.setText("Stopping background sharing service…");
-        if(heroStatus!=null) heroStatus.setText("Sharing stopped");
+        if(shareButton!=null)shareButton.setText("Start sharing");
+        if(shareView!=null)shareView.setText("Stopping background sharing service…");
+        if(heroStatus!=null)heroStatus.setText("Sharing is stopped");
     }
-
     @Override protected void onDestroy() {
         stopDiscovery();
-        try { unregisterReceiver(shareStatusReceiver); } catch(IllegalArgumentException ignored) {}
+        try{unregisterReceiver(shareStatusReceiver);}catch(IllegalArgumentException ignored){}
         super.onDestroy();
     }
 }
