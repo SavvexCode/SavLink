@@ -14,6 +14,7 @@ import java.security.interfaces.ECPublicKey;
 import java.security.spec.*;
 import java.util.*;
 import javax.net.ssl.*;
+import org.conscrypt.Conscrypt;
 import javax.security.auth.x500.X500Principal;
 
 final class AndroidIdentity {
@@ -171,7 +172,7 @@ final class AndroidIdentity {
             public void checkServerTrusted(X509Certificate[] c, String a) {}
         }};
 
-        SSLContext ssl = SSLContext.getInstance("TLSv1.3");
+        SSLContext ssl = SSLContext.getInstance("TLSv1.3", Conscrypt.newProvider());
         ssl.init(new KeyManager[]{tlsKeyManager}, trust, new SecureRandom());
         return ssl;
     }

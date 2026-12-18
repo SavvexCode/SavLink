@@ -75,11 +75,11 @@ struct Handle
 void set_timeout(Socket s)
 {
 #ifdef _WIN32
-    DWORD timeout = 20000;
+    DWORD timeout = 120000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
 #else
-    timeval timeout{20, 0};
+    timeval timeout{120, 0};
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 #endif

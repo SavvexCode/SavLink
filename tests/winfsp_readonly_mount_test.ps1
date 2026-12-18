@@ -87,22 +87,49 @@ try {
     }
     if (-not $mounted) { throw "Timed out waiting for S: mount" }
 
-    $rootEntries = @(Get-ChildItem -LiteralPath $mountDrive)
+    # WinFsp exposes the drive letter before the first remote directory
+    # enumeration has necessarily completed. Retry transient startup/cancelled
+    # requests rather than treating that brief mount warm-up as a product failure.
+    $rootEntries = @()
+    $rootDeadline = (Get-Date).AddSeconds(10)
+    $rootListed = $false
+    while ((Get-Date) -lt $rootDeadline) {
+        try {
+            $rootEntries = @(Get-ChildItem -LiteralPath $mountDrive -ErrorAction Stop)
+            if ($rootEntries.Name -contains "root.txt" -and $rootEntries.Name -contains "nested") {
+                $rootListed = $true
+                break
+            }
+        } catch {
+            Start-Sleep -Milliseconds 250
+            continue
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $rootListed) {
+        throw "WinFsp root directory enumeration did not become ready: $($rootEntries.Name -join ', ')"
+    }
     if ($rootEntries.Name -notcontains "root.txt" -or $rootEntries.Name -notcontains "nested") {
         throw "Root directory enumeration did not return expected entries: $($rootEntries.Name -join ', ')"
     }
+    # Use .NET path combination for WinFsp drive paths; Join-Path may reject
+    # a mounted filesystem before PowerShell has registered it as a PSDrive.
+    $nestedPath = [IO.Path]::Combine($mountDrive, "nested")
+    $rootFile = [IO.Path]::Combine($mountDrive, "root.txt")
+    $nestedFile = [IO.Path]::Combine($nestedPath, "nested.txt")
+    $largeFile = [IO.Path]::Combine($nestedPath, "large.bin")
     for ($i = 0; $i -lt 3; $i++) {
-        $nestedEntries = @(Get-ChildItem -LiteralPath (Join-Path $mountDrive "nested"))
+        $nestedEntries = @(Get-ChildItem -LiteralPath $nestedPath)
         if ($nestedEntries.Name -notcontains "nested.txt" -or $nestedEntries.Name -notcontains "large.bin") {
             throw "Nested directory enumeration failed on pass $i"
         }
     }
-    $rootText = [IO.File]::ReadAllText((Join-Path $mountDrive "root.txt"))
-    $nestedText = [IO.File]::ReadAllText((Join-Path $mountDrive "nested\nested.txt"))
+    $rootText = [IO.File]::ReadAllText($rootFile)
+    $nestedText = [IO.File]::ReadAllText($nestedFile)
     if ($rootText -ne "SavLink root read verified" -or $nestedText -ne "SavLink nested read verified") {
         throw "Mounted drive text content mismatch"
     }
-    $remotePayload = [IO.File]::ReadAllBytes((Join-Path $mountDrive "nested\large.bin"))
+    $remotePayload = [IO.File]::ReadAllBytes($largeFile)
     $sha = [Security.Cryptography.SHA256]::Create()
     $sourceHash = [Convert]::ToBase64String($sha.ComputeHash($payload))
     $sha.Dispose()
@@ -114,7 +141,7 @@ try {
     }
 
     $writeRejected = $false
-    try { [IO.File]::WriteAllText((Join-Path $mountDrive "must-not-exist.txt"), "no") }
+    try { [IO.File]::WriteAllText([IO.Path]::Combine($mountDrive, "must-not-exist.txt"), "no") }
     catch { $writeRejected = $true }
     if (-not $writeRejected) { throw "Read-only mount unexpectedly accepted a write" }
     if (Test-Path (Join-Path $share "must-not-exist.txt")) { throw "Read-only test unexpectedly modified the share" }

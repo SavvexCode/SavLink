@@ -108,6 +108,24 @@ This test uses an available network interface on the development PC. It is not a
 
 The existing authenticated filesystem loopback and WinFsp mount tests remain part of the regression suite. All tests run in isolated temporary directories; the user's real identity/trust registry and active mounted drives are not used by the LAN integration test.
 
+## Safe temporary-address fallback — implementation in progress
+
+The Windows helper `packaging/windows/SavLink-EthernetFallback.ps1` now provides a guarded, explicit fallback-address operation:
+
+- It only accepts an adapter that is link-up, reports `HardwareInterface=true`, and has NDIS physical medium `802.3 Ethernet (14)`. Virtual, Wi-Fi, Bluetooth, and disconnected adapters are rejected.
+- Primary and Secondary roles map to `192.168.254.1/24` and `192.168.254.2/24` respectively.
+- It checks existing IPv4 addresses, overlapping IPv4 routes/subnets on all interfaces, and a responding host before applying.
+- It uses the Windows IP Helper `AddIPAddress` API to add a volatile secondary IPv4 address. This avoids the `New-NetIPAddress` behavior that automatically disables DHCP on an interface where DHCP is enabled. The API-created address is temporary and Windows removes it when the adapter object is reset or the PC restarts ([Microsoft: AddIPAddress/DeleteIPAddress](https://learn.microsoft.com/en-us/windows/win32/iphlp/managing-ip-addresses-using-addipaddress-and-deleteipaddress); [Microsoft: New-NetIPAddress](https://learn.microsoft.com/en-us/powershell/module/nettcpip/new-netipaddress)).
+- It does not intentionally alter the adapter's DHCP mode, existing addresses, gateway, DNS or routes.
+- It writes a protected, durable per-adapter journal before adding the address, then immediately records the IP Helper NTE deletion context and instance. The journal also records the adapter GUID and exact temporary address.
+- A SYSTEM startup task runs recovery after reboot. Since Windows removes API-created addresses on restart, recovery clears stale journals; if the address still exists, it removes it through the saved NTE context and only on the original adapter identity.
+- The helper waits for Windows duplicate-address detection to report the address as Preferred. If that check fails, it deletes the exact NTE it created.
+- The Windows node exposes explicit UAC-protected apply, per-adapter restore and restore-all commands. The Qt Devices page now offers a direct-Ethernet fallback action when discovery finds no pairing listener. It only offers Apply for a link-up physical Ethernet adapter with no preferred IPv4 address; it does not automatically replace an existing APIPA or DHCP address.
+- The Qt app attempts restore-all on normal close when it applied the fallback and there are no active mounts or shares. The startup recovery task handles stale journals after reboot. If the app crashes while Windows remains running, use Restore fallback or the restore-all command; reboot recovery is not an immediate process-crash watchdog.
+- The installer now includes the helper. Uninstall runs a guarded Cleanup action: it restores recorded temporary addresses before removing the recovery task/data, and retains the task/helper if any journal cannot be safely recovered.
+
+The helper has passed PowerShell syntax parsing, read-only adapter inspection, IP/mask byte-order checks, and the new `ethernet_fallback_safety` CTest. Windows node and Qt desktop builds pass. No address has been applied and no recovery task has been installed on this PC. The actual apply/restore path still needs controlled two-PC validation; the safety test currently checks the guard contract and read-only inspection, not a live adapter mutation.
+
 ## Physical verification still required
 
 - [ ] Connect two physical Windows PCs directly by Ethernet, with no router.

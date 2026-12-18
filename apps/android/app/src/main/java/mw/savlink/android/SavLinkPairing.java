@@ -4,6 +4,9 @@ import android.app.Activity;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
+import java.util.Enumeration;
+import java.util.ArrayList;
+import java.util.List;
 import java.security.SecureRandom;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -12,14 +15,36 @@ final class SavLinkPairing {
     interface Approval { void request(String name,String id,String fingerprint,java.util.function.Consumer<Boolean> result); }
     interface Status { void update(String text); }
 
+    private static String localIpv4Addresses() {
+        List<String> preferred=new ArrayList<>(), other=new ArrayList<>();
+        try {
+            Enumeration<NetworkInterface> interfaces=NetworkInterface.getNetworkInterfaces();
+            while(interfaces!=null && interfaces.hasMoreElements()) {
+                NetworkInterface network=interfaces.nextElement();
+                if(!network.isUp() || network.isLoopback())continue;
+                String name=network.getName().toLowerCase(java.util.Locale.ROOT);
+                Enumeration<InetAddress> addresses=network.getInetAddresses();
+                while(addresses.hasMoreElements()) {
+                    InetAddress address=addresses.nextElement();
+                    if(!(address instanceof Inet4Address) || address.isLoopbackAddress())continue;
+                    String ip=address.getHostAddress();
+                    if(name.startsWith("wlan")||name.startsWith("wifi")||name.startsWith("eth")||name.startsWith("usb"))preferred.add(ip);
+                    else other.add(ip);
+                }
+            }
+        } catch(Exception ignored) {}
+        List<String> result=preferred.isEmpty()?other:preferred;
+        return result.isEmpty()?"No local IPv4 address found":String.join("  ·  ",result);
+    }
+
     static void listen(Activity activity, AndroidIdentity identity, Approval approval, Status status) {
         new Thread(() -> {
             try (ServerSocket server=new ServerSocket()) {
                 server.setReuseAddress(true);
                 server.bind(new InetSocketAddress(45823),1); server.setSoTimeout(120000);
-                status.update("Pairing listener ready on port 45823");
+                status.update("Listening on "+localIpv4Addresses()+":45823. On Windows, choose Pair Android and enter one of these addresses.");
                 try (Socket socket=server.accept()) {
-                    socket.setSoTimeout(20000);
+                    socket.setSoTimeout(120000);
                     BufferedReader in=new BufferedReader(new InputStreamReader(socket.getInputStream(),StandardCharsets.UTF_8));
                     BufferedWriter out=new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(),StandardCharsets.UTF_8));
                     String sid=identity.id(), skey=identity.publicKeyHex(), snonce=randomHex();

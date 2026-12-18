@@ -1,4 +1,6 @@
 #include <cstdint>
+#include <array>
+#include <cstdlib>
 #include <algorithm>
 #include <filesystem>
 #include <string>
@@ -17,6 +19,12 @@
 #include "savlink/tcp_transport.hpp"
 #include "savlink/secure_transport.hpp"
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#include <shellapi.h>
 #include "savlink/winfsp_remote.hpp"
 #endif
 #include "savlink/version.hpp"
@@ -26,23 +34,53 @@ namespace
 {
     constexpr std::uint16_t default_tcp_port = 45822;
 
-    void print_network_interfaces()
+    const char* interface_kind_name(savlink::network::InterfaceKind kind)
+    {
+        using savlink::network::InterfaceKind;
+        switch (kind)
+        {
+        case InterfaceKind::ethernet: return "ETHERNET";
+        case InterfaceKind::wifi: return "WI-FI";
+        case InterfaceKind::loopback: return "LOOPBACK";
+        case InterfaceKind::other: return "OTHER";
+        default: return "UNKNOWN";
+        }
+    }
+
+    void print_network_interfaces(bool ethernet_only = false)
     {
         const auto interfaces = savlink::network::enumerate_network_interfaces();
-        if (interfaces.empty())
-        {
-            std::cout << "No IPv4 network interfaces were found.\n";
-            return;
-        }
-        std::cout << "Local IPv4 network interfaces:\n";
+        bool printed = false;
+        std::cout << (ethernet_only
+            ? "Direct Ethernet adapter diagnostics (read-only):\n"
+            : "Local IPv4 network interfaces:\n");
         for (const auto& interface : interfaces)
         {
+            if (ethernet_only &&
+                (interface.kind != savlink::network::InterfaceKind::ethernet || interface.is_loopback))
+                continue;
+            printed = true;
             std::cout << "  " << interface.name
                       << " | " << interface.ipv4_address
-                      << " | " << (interface.is_up ? "UP" : "DOWN");
-            if (interface.is_loopback) std::cout << " | LOOPBACK";
+                      << " | " << (interface.is_up ? "UP" : "DOWN")
+                      << " | " << interface_kind_name(interface.kind);
+            if (interface.subnet_prefix_length != 0)
+                std::cout << " | /" << static_cast<unsigned int>(interface.subnet_prefix_length);
+            if (!interface.gateway_address.empty())
+                std::cout << " | gateway " << interface.gateway_address;
+            if (!interface.adapter_id.empty())
+                std::cout << " | adapter " << interface.adapter_id;
+            if (ethernet_only)
+                std::cout << " | " << (interface.is_physical ? "PHYSICAL" : "VIRTUAL/UNCONFIRMED");
+            std::cout << " | " << (interface.dhcp_enabled ? "DHCP" : "STATIC/UNKNOWN");
             std::cout << '\n';
         }
+        if (!printed)
+            std::cout << (ethernet_only
+                ? "No IPv4 Ethernet adapters were found.\n"
+                : "No IPv4 network interfaces were found.\n");
+        if (ethernet_only)
+            std::cout << "No adapter settings were changed.\n";
     }
 
     unsigned int parse_unsigned(const char* value, unsigned int maximum,
@@ -77,10 +115,63 @@ namespace
         return static_cast<std::uint16_t>(port);
     }
 
+#ifdef _WIN32
+    int run_ethernet_fallback_helper(const wchar_t* action, std::uint32_t interface_index = 0,
+                                     const wchar_t* role = nullptr)
+    {
+        std::array<wchar_t, 32768> executable{};
+        const DWORD length = GetModuleFileNameW(nullptr, executable.data(),
+                                                static_cast<DWORD>(executable.size()));
+        if (length == 0 || length >= executable.size())
+            throw std::runtime_error("Could not locate the SavLink executable.");
+
+        const std::filesystem::path helper =
+            std::filesystem::path(executable.data()).parent_path() / L"SavLink-EthernetFallback.ps1";
+        if (!std::filesystem::exists(helper))
+            throw std::runtime_error("SavLink-EthernetFallback.ps1 is missing beside savlink-node.exe.");
+
+        const std::filesystem::path powershell =
+            std::filesystem::path(std::getenv("SystemRoot") ? std::getenv("SystemRoot") : "C:\\Windows") /
+            L"System32" / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+        std::wstring parameters = L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
+            helper.wstring() + L"\" -Action " + action;
+        if (interface_index != 0)
+            parameters += L" -InterfaceIndex " + std::to_wstring(interface_index);
+        if (role != nullptr) parameters += L" -Role " + std::wstring(role);
+
+        SHELLEXECUTEINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = L"runas";
+        info.lpFile = powershell.c_str();
+        info.lpParameters = parameters.c_str();
+        info.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&info)) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_CANCELLED)
+                throw std::runtime_error("Administrator approval was cancelled; no network settings were changed.");
+            throw std::runtime_error("Could not start the elevated Ethernet helper (Windows error " +
+                                     std::to_string(error) + ").");
+        }
+
+        WaitForSingleObject(info.hProcess, INFINITE);
+        DWORD exit_code = 1;
+        GetExitCodeProcess(info.hProcess, &exit_code);
+        CloseHandle(info.hProcess);
+        return static_cast<int>(exit_code);
+    }
+#endif
+
     void print_usage()
     {
         std::cout << "SavLink " << savlink::version << '\n';
         std::cout << "  --interfaces                 Inspect local IPv4 interfaces\n";
+#ifdef _WIN32
+        std::cout << "  --ethernet-diagnose          Inspect Ethernet adapters without changing settings\n";
+        std::cout << "  --ethernet-fallback-apply index Primary|Secondary  Request temporary direct-link IP (UAC)\n";
+        std::cout << "  --ethernet-fallback-restore index                  Remove SavLink temporary IP (UAC)\n";
+        std::cout << "  --ethernet-fallback-restore-all                    Recover all SavLink temporary IPs (UAC)\n";
+#endif
         std::cout << "  --discover [seconds]         Discover peers (1-300 seconds)\n";
 #ifdef _WIN32
         std::cout << "  --auto-mount id [port|auto] [drive] Wait for one trusted peer and mount it automatically (default R:)\n";
@@ -220,6 +311,43 @@ int main(int argc, char* argv[])
             savlink::pairing::run_pair_client(argv[2], port);
             return 0;
         }
+
+#ifdef _WIN32
+        if (argc > 1 && std::string_view{argv[1]} == "--ethernet-diagnose")
+        {
+            print_network_interfaces(true);
+            return 0;
+        }
+
+        if (argc > 1 && std::string_view{argv[1]} == "--ethernet-fallback-apply")
+        {
+            if (argc != 4)
+                throw std::invalid_argument("Usage: savlink-node --ethernet-fallback-apply interface-index Primary|Secondary");
+            const auto index = parse_unsigned(argv[2], 4294967295U, "Interface index must be a valid positive integer");
+            if (index == 0) throw std::invalid_argument("Interface index must be a valid positive integer");
+            const std::string_view role{argv[3]};
+            if (role != "Primary" && role != "Secondary")
+                throw std::invalid_argument("Fallback role must be Primary or Secondary");
+            return run_ethernet_fallback_helper(L"Apply", index,
+                role == "Primary" ? L"Primary" : L"Secondary");
+        }
+
+        if (argc > 1 && std::string_view{argv[1]} == "--ethernet-fallback-restore")
+        {
+            if (argc != 3)
+                throw std::invalid_argument("Usage: savlink-node --ethernet-fallback-restore interface-index");
+            const auto index = parse_unsigned(argv[2], 4294967295U, "Interface index must be a valid positive integer");
+            if (index == 0) throw std::invalid_argument("Interface index must be a valid positive integer");
+            return run_ethernet_fallback_helper(L"Restore", index);
+        }
+
+        if (argc > 1 && std::string_view{argv[1]} == "--ethernet-fallback-restore-all")
+        {
+            if (argc != 2)
+                throw std::invalid_argument("Usage: savlink-node --ethernet-fallback-restore-all");
+            return run_ethernet_fallback_helper(L"Recover");
+        }
+#endif
 
         if (argc > 1 && std::string_view{argv[1]} == "--interfaces")
         {

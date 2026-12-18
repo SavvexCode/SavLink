@@ -37,6 +37,11 @@ try {
     if (-not (Test-Path $runtimeDll)) { throw "WinFsp runtime DLL is missing beside the test executable" }
     Copy-Item $runtimeDll (Join-Path $a "winfsp-x64.dll")
     Copy-Item $runtimeDll (Join-Path $b "winfsp-x64.dll")
+    # savlink-node is built with the MinGW runtime; isolated test devices need its sibling DLLs.
+    Get-ChildItem (Split-Path $ExePath -Parent) -Filter "*.dll" | ForEach-Object {
+        Copy-Item $_.FullName $a -Force
+        Copy-Item $_.FullName $b -Force
+    }
     [System.IO.File]::WriteAllText((Join-Path $share "hello.txt"), "Hello from SavLink loopback integration test.", [System.Text.UTF8Encoding]::new($false))
     [System.IO.File]::WriteAllText($approval, "YES" + [char]13 + [char]10, [System.Text.Encoding]::ASCII)
     foreach ($device in @($a, $b)) {
@@ -69,7 +74,11 @@ try {
     if (-not $thirdClient.WaitForExit(15000)) { $thirdClient.Kill(); throw "Parallel client session timed out" }
     $secondClient.Refresh()
     $thirdClient.Refresh()
-    if (-not (Test-Path $helloDownloadPath) -or -not (Test-Path $parallelDownloadPath)) { throw "One of the concurrent client sessions did not create its destination" }
+    if (-not (Test-Path $helloDownloadPath) -or -not (Test-Path $parallelDownloadPath)) {
+        $secondError = Get-Content (Join-Path $root "second-client.err") -Raw
+        $thirdError = Get-Content (Join-Path $root "third-client.err") -Raw
+        throw "One of the concurrent client sessions did not create its destination.`nSecond client: $secondError`nThird client: $thirdError"
+    }
     if ([System.IO.File]::ReadAllText($helloDownloadPath) -ne "Hello from SavLink loopback integration test." -or [System.IO.File]::ReadAllText($parallelDownloadPath) -ne "Hello from SavLink loopback integration test.") { throw "Concurrent client sessions returned incorrect bytes" }
     Stop-SavLinkTestProcess $shareServer
     $clientOutput = Get-Content (Join-Path $root "share-client.out") -Raw
@@ -139,12 +148,16 @@ try {
     if (-not (Test-Path (Join-Path $share "created-from-client") -PathType Container)) { throw "Remote MKDIR did not create the requested directory" }
     Write-Output "Remote directory creation/MKDIR: PASS"
 }
+catch {
+    $testFailed = $true
+    throw
+}
 finally {
     foreach ($process in @($pairServer, $shareServer, $writeServer, $mkdirServer, $downloadServer, $renameServer, $removeServer, $statServer, $pairClient, $shareClient, $sessionCheckClient, $putClient, $getClient, $statClient, $renameClient, $removeClient, $mkdirClient, $secondClient, $thirdClient)) {
         Stop-SavLinkTestProcess $process
     }
     if (Test-Path $root) {
-        if ($env:SAVLINK_KEEP_TEST_ARTIFACTS -eq "1") { Write-Output "SavLink E2E artifacts retained at: $root" }
+        if ($env:SAVLINK_KEEP_TEST_ARTIFACTS -eq "1" -or $testFailed) { Write-Output "SavLink E2E artifacts retained at: $root" }
         else {
             for ($attempt = 0; $attempt -lt 5 -and (Test-Path $root); $attempt++) {
                 try { Remove-Item $root -Recurse -Force -ErrorAction Stop }

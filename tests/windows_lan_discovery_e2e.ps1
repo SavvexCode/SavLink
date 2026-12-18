@@ -44,6 +44,11 @@ try {
     if (-not (Test-Path $runtimeDll)) { throw "WinFsp runtime DLL is missing beside the test executable" }
     Copy-Item $runtimeDll (Join-Path $a "winfsp-x64.dll")
     Copy-Item $runtimeDll (Join-Path $b "winfsp-x64.dll")
+    # savlink-node is built with the MinGW runtime; isolated test devices need its sibling DLLs.
+    Get-ChildItem (Split-Path $ExePath -Parent) -Filter "*.dll" | ForEach-Object {
+        Copy-Item $_.FullName $a -Force
+        Copy-Item $_.FullName $b -Force
+    }
     [IO.File]::WriteAllText((Join-Path $share "root.txt"), "SavLink LAN discovery and share endpoint verified")
     [IO.File]::WriteAllText($approval, "YES" + [char]13 + [char]10, [Text.Encoding]::ASCII)
 

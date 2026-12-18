@@ -3,6 +3,7 @@ package mw.savlink.android;
 import android.app.Activity;
 import android.animation.ValueAnimator;
 import android.app.AlertDialog;
+import android.app.ProgressDialog;
 import android.content.*;
 import android.content.res.ColorStateList;
 import android.graphics.*;
@@ -13,9 +14,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
+import android.view.SurfaceView;
 import android.view.animation.AlphaAnimation;
 import android.view.animation.Animation;
 import android.widget.*;
+import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -142,7 +145,7 @@ public final class MainActivity extends Activity {
         words.addView(label("SavLink",19,TEXT,true));
         words.addView(label("YOUR STORAGE. YOUR NETWORK.",9,MUTED,true));
         header.addView(words,new LinearLayout.LayoutParams(0,-2,1));
-        TextView version=label("0.4.0",10,MUTED,true);
+        TextView version=label("0.5.0",10,MUTED,true);
         header.addView(version);
         parent.addView(header);
         space(parent,dp(30));
@@ -328,7 +331,7 @@ public final class MainActivity extends Activity {
         page.addView(repo,rp);
         repo.setOnClickListener(v->openUrl("https://github.com/SavvexCode/SavLink"));
         space(page,dp(24));
-        TextView meta=label("SAVLINK FOR ANDROID  ·  VERSION 0.4.0",10,MUTED,true);
+        TextView meta=label("SAVLINK FOR ANDROID  ·  VERSION 0.5.0",10,MUTED,true);
         meta.setGravity(Gravity.CENTER);
         page.addView(meta);
     }
@@ -360,7 +363,7 @@ public final class MainActivity extends Activity {
         space(page,dp(20));
         page.addView(label("APP INFORMATION",10,BLUE,true));
         space(page,dp(9));
-        page.addView(label("Version     0.4.0\nPlatform    Android\nDevice ID   "+shortId(deviceId),12,MUTED,false));
+        page.addView(label("Version     0.5.0\nPlatform    Android\nDevice ID   "+shortId(deviceId),12,MUTED,false));
         space(page,dp(22));
         separator(page);
         TextView about=label("About SavLink     ›",15,TEXT,true);
@@ -472,6 +475,17 @@ public final class MainActivity extends Activity {
         TextView state=label(trusted?(online?"TRUSTED":"OFFLINE"):"NEW",9,
             online?GREEN:MUTED,true);
         row.addView(state);
+        if(trusted && online) {
+            Button browse=button("Browse",true);
+            LinearLayout.LayoutParams bp=new LinearLayout.LayoutParams(dp(76),dp(36));
+            bp.leftMargin=dp(8);
+            row.addView(browse,bp);
+            browse.setOnClickListener(v->{
+                PeerInfo peer;
+                synchronized(peers){peer=peers.get(id);}
+                if(peer!=null) browseRemote(peer);
+            });
+        }
         parent.addView(row);
         if(!trusted && !renderedPeerIds.contains(id)) {
             row.setAlpha(0f); row.setTranslationX(dp(12));
@@ -489,6 +503,121 @@ public final class MainActivity extends Activity {
                 startPairing();
             });
         }
+    }
+
+    private void browseRemote(PeerInfo peer) {
+        String[] endpoint=peer.endpoint.split(":");
+        if(endpoint.length<2){Toast.makeText(this,"Invalid device address",Toast.LENGTH_SHORT).show();return;}
+        String host=peer.endpoint.substring(0,peer.endpoint.lastIndexOf(':'));
+        int port;
+        try{port=Integer.parseInt(endpoint[endpoint.length-1]);}
+        catch(Exception e){Toast.makeText(this,"Invalid device port",Toast.LENGTH_SHORT).show();return;}
+        ProgressDialog progress=new ProgressDialog(this);
+        progress.setMessage("Connecting securely to "+peer.name+"…");
+        progress.setCancelable(false);progress.show();
+        new Thread(()->{
+            try {
+                RemotePcClient client=new RemotePcClient(identity,host,port,peer.id);
+                runOnUiThread(()->{if(!isFinishing()){progress.dismiss();showRemoteFolder(peer,client,"");}else client.close();});
+            } catch(Exception e) {
+                runOnUiThread(()->{progress.dismiss();new AlertDialog.Builder(this).setTitle("Could not connect")
+                    .setMessage(e.getMessage()).setPositiveButton("OK",null).show();});
+            }
+        },"SavLink-Remote-Browse").start();
+    }
+
+    private void showRemoteFolder(PeerInfo peer,RemotePcClient client,String path) {
+        ProgressDialog progress=new ProgressDialog(this);
+        progress.setMessage("Loading "+(path.isEmpty()?"shared folder":path)+"…");
+        progress.setCancelable(false);progress.show();
+        new Thread(()->{
+            try {
+                List<RemotePcClient.Entry> entries=client.list(path);
+                runOnUiThread(()->{
+                    if(isFinishing()){client.close();return;}
+                    progress.dismiss();
+                    String[] labels=new String[entries.size()];
+                    for(int i=0;i<entries.size();i++){
+                        RemotePcClient.Entry e=entries.get(i);
+                        labels[i]=(e.directory?"▰  ":"▤  ")+e.name+(e.directory?"/":"   ·   "+android.text.format.Formatter.formatFileSize(this,e.size));
+                    }
+                    AlertDialog dialog=new AlertDialog.Builder(this).setTitle(peer.name+"  /  "+(path.isEmpty()?"Shared folder":path))
+                        .setItems(labels,(d,which)->{
+                            RemotePcClient.Entry e=entries.get(which);
+                            String child=path.isEmpty()?e.name:path+"/"+e.name;
+                            if(e.directory)showRemoteFolder(peer,client,child);
+                            else playRemoteFile(peer,client,child,path,e.size);
+                        }).setNegativeButton(path.isEmpty()?"Close":"Back",(d,w)->{
+                            if(path.isEmpty())client.close();
+                            else {int slash=path.lastIndexOf('/');showRemoteFolder(peer,client,slash<0?"":path.substring(0,slash));}
+                        }).create();
+                    dialog.setOnCancelListener(d->{if(path.isEmpty())client.close();else {int slash=path.lastIndexOf('/');showRemoteFolder(peer,client,slash<0?"":path.substring(0,slash));}});
+                    dialog.show();
+                });
+            } catch(Exception e) {
+                runOnUiThread(()->{progress.dismiss();new AlertDialog.Builder(this).setTitle("Folder unavailable")
+                    .setMessage(e.getMessage()).setPositiveButton("Close",(d,w)->client.close()).show();});
+            }
+        },"SavLink-Remote-List").start();
+    }
+
+    private void playRemoteFile(PeerInfo peer,RemotePcClient client,String path,String parentPath,long size) {
+        String lower=path.toLowerCase(Locale.ROOT);
+        boolean media=lower.endsWith(".mp4")||lower.endsWith(".mkv")||lower.endsWith(".webm")||
+            lower.endsWith(".mp3")||lower.endsWith(".wav")||lower.endsWith(".m4a")||
+            lower.endsWith(".aac")||lower.endsWith(".ogg")||lower.endsWith(".flac");
+        if(!media) {
+            new AlertDialog.Builder(this).setTitle("File selected").setMessage(path+"\n\nPreview is available for common audio and video formats.")
+                .setPositiveButton("Back to folder",(d,w)->showRemoteFolder(peer,client,parentPath)).show();return;
+        }
+        ProgressDialog progress=new ProgressDialog(this);progress.setMessage("Opening media stream…");progress.setCancelable(false);progress.show();
+        new Thread(()->{
+            long handle=0;
+            try {
+                handle=client.openRead(path);
+                final long h=handle;
+                runOnUiThread(()->{
+                    SurfaceView surface=new SurfaceView(this);
+                    LinearLayout layout=new LinearLayout(this);layout.setOrientation(LinearLayout.VERTICAL);
+                    layout.setPadding(dp(12),dp(8),dp(12),dp(8));
+                    layout.addView(surface,new LinearLayout.LayoutParams(-1,dp(220)));
+                    TextView caption=label(path,12,MUTED,false);caption.setMaxLines(2);layout.addView(caption);
+                    AlertDialog dialog=new AlertDialog.Builder(this).setTitle("SavLink · "+peer.name).setView(layout).setNegativeButton("Close",null).create();
+                    android.media.MediaPlayer player=new android.media.MediaPlayer();
+                    final long fileHandle=h;
+                    player.setDataSource(new android.media.MediaDataSource(){
+                        @Override public int readAt(long position,byte[] buffer,int offset,int length)throws IOException{
+                            if(position>=size)return -1;
+                            int wanted=(int)Math.min(Math.min((long)length,RemotePcClient.CHUNK),size-position);
+                            byte[] bytes=client.read(fileHandle,position,wanted);
+                            if(bytes.length==0)return -1;
+                            System.arraycopy(bytes,0,buffer,offset,bytes.length);return bytes.length;
+                        }
+                        @Override public long getSize(){return size;}
+                        @Override public void close(){try{client.closeHandle(fileHandle);}catch(Exception ignored){}}
+                    });
+                    player.setOnPreparedListener(mp->{progress.dismiss();mp.setDisplay(surface.getHolder());mp.start();});
+                    player.setOnErrorListener((mp,what,extra)->{progress.dismiss();Toast.makeText(this,"Media playback failed ("+what+"/"+extra+")",Toast.LENGTH_LONG).show();return true;});
+                    surface.getHolder().addCallback(new android.view.SurfaceHolder.Callback(){
+                        public void surfaceCreated(android.view.SurfaceHolder holder){player.setDisplay(holder);}
+                        public void surfaceChanged(android.view.SurfaceHolder holder,int f,int w,int h2){}
+                        public void surfaceDestroyed(android.view.SurfaceHolder holder){player.setDisplay(null);}
+                    });
+                    dialog.setOnDismissListener(d->new Thread(()->{try{player.release();}catch(Exception ignored){} runOnUiThread(()->{if(!isFinishing())showRemoteFolder(peer,client,parentPath);});},"SavLink-Media-Close").start());
+                    dialog.show();
+                    try{player.prepareAsync();}
+                    catch(Exception ex){
+                        progress.dismiss();
+                        Toast.makeText(this,"Could not start media playback: "+ex.getMessage(),Toast.LENGTH_LONG).show();
+                        dialog.dismiss();
+                    }
+                });
+            } catch(Exception e) {
+                if(handle!=0)try{client.closeHandle(handle);}catch(Exception ignored){}
+                runOnUiThread(()->{progress.dismiss();new AlertDialog.Builder(this).setTitle("Playback unavailable")
+                    .setMessage(e.getMessage()).setPositiveButton("Close",null).show();});
+            }
+        },"SavLink-Media-Open").start();
     }
 
     private void addBottomItem(String name,String glyph,boolean selected) {

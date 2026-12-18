@@ -2,6 +2,8 @@
 /build/
 /cmake-build-*/
 /out/
+/dist/
+/packaging/windows/prerequisites/*.msi
 
 # IDE and editor
 .vs/

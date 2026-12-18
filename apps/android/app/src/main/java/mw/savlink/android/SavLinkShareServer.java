@@ -11,7 +11,7 @@ import android.system.Os;
 import android.system.OsConstants;
 import android.system.StructStat;
 import android.system.ErrnoException;
-import android.net.ssl.SSLSockets;
+import org.conscrypt.Conscrypt;
 import android.os.Build;
 import android.util.Log;
 import javax.net.ssl.*;
@@ -146,7 +146,7 @@ final class SavLinkShareServer {
         if(clientId.equals(identity.id())) throw new IOException("Refusing self-connection");
         final byte[] exporter;
         try {
-            exporter=SSLSockets.exportKeyingMaterial(socket,EXPORTER,null,32);
+            exporter=Conscrypt.exportKeyingMaterial(socket,EXPORTER,null,32);
         } catch(Exception e) {
             throw new IOException("TLS exporter unavailable on this Android TLS provider: "+e.getClass().getSimpleName()+": "+e.getMessage(),e);
         }
@@ -192,11 +192,15 @@ final class SavLinkShareServer {
         switch(op) {
         case OP_LIST: {
             String path=new String(p,StandardCharsets.UTF_8);
-            List<Child> children=path.replace('\\','/').replaceAll("^/+","").isEmpty()?listRootChildren():listChildren(resolve(path));
+            path=path.replace('\\','/').replaceAll("^/+","");
+            List<Child> children=path.isEmpty()?listRootChildren():listChildren(resolve(path));
             long folders=children.stream().filter(c -> c.directory).count();
             status.update("Directory listing: "+(path.isEmpty()?"/":path)+" — "+children.size()+" entries ("+folders+" folders, "+(children.size()-folders)+" files)");
             w.u32(children.size());
-            for(Child c:children) { w.string16(c.name); w.u8(c.directory?1:0); w.u64(c.size); }
+            for(Child c:children) {
+                Meta m=metadata(c.uri);
+                w.string16(c.name); w.u8(m.directory?1:0); w.u64(m.size);
+            }
             return w.bytes();
         }
         case OP_STAT: {

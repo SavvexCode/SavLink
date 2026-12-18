@@ -1189,6 +1189,8 @@ namespace savlink::secure
         std::cout << "Approved share: " << validated_share.root().string() << "\n";
         std::cout << "Accepting up to 16 concurrent authenticated client sessions. Press Ctrl+C to stop.\n";
         auto active_clients = std::make_shared<std::atomic<unsigned int>>(0);
+        // Schannel/CNG credential creation is serialized; authenticated file sessions remain concurrent.
+        static std::mutex tls_setup_mutex;
         const auto approved_root = validated_share.root();
         for (;;)
         {
@@ -1216,14 +1218,20 @@ namespace savlink::secure
                     try
                     {
                         set_timeouts(connection.get());
-                        EphemeralCertificate certificate;
-                        Credentials credentials(true, certificate.get());
+                        std::unique_ptr<EphemeralCertificate> certificate;
+                        std::unique_ptr<Credentials> credentials;
                         SecurityContext context;
-                        tls_handshake(connection.get(), true, credentials, context);
-                        TlsStream tls(connection.get(), context.get());
-                        authenticate(tls, context.get(), true);
-                        serve_filesystem(tls, approved_root, allow_write);
-                        send_close_notify(connection.get(), true, credentials, context);
+                        std::unique_ptr<TlsStream> tls;
+                        {
+                            std::lock_guard setup_lock(tls_setup_mutex);
+                            certificate = std::make_unique<EphemeralCertificate>();
+                            credentials = std::make_unique<Credentials>(true, certificate->get());
+                            tls_handshake(connection.get(), true, *credentials, context);
+                            tls = std::make_unique<TlsStream>(connection.get(), context.get());
+                            authenticate(*tls, context.get(), true);
+                        }
+                        serve_filesystem(*tls, approved_root, allow_write);
+                        send_close_notify(connection.get(), true, *credentials, context);
                     }
                     catch (const std::exception& error)
                     {
@@ -1626,8 +1634,18 @@ namespace savlink::secure
                 session_response.flags != savlink::protocol::response_flag ||
                 session_response.opcode != savlink::protocol::Opcode::response)
                 throw std::runtime_error("Remote filesystem session close failed");
-            send_close_notify(connection.get(), false, credentials, context);
+            // The filesystem CLOSE response is the authoritative completion
+            // acknowledgement. A peer may close its TCP socket immediately after
+            // sending its TLS close-notify, racing this client's best-effort
+            // close-notify write. Commit the fully received temporary file first;
+            // TLS shutdown failure must not discard a verified completed download.
             std::filesystem::rename(temporary, local_file);
+            try {
+                send_close_notify(connection.get(), false, credentials, context);
+            } catch (const std::exception& error) {
+                std::cerr << "SavLink: download completed; TLS shutdown was not acknowledged: "
+                          << error.what() << "\n";
+            }
             std::cout << "\nDownload complete: " << remote_path << " -> " << local_file.string() << "\n";
         }
         catch (...) {

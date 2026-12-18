@@ -42,6 +42,14 @@ target_include_directories(savlink-node PRIVATE
 target_compile_features(savlink-node PRIVATE cxx_std_20)
 
 if(WIN32)
+    add_custom_target(savlink-ethernet-fallback-helper ALL
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/SavLink-EthernetFallback.ps1"
+            "${CMAKE_CURRENT_BINARY_DIR}/SavLink-EthernetFallback.ps1"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/SavLink-EthernetFallback.ps1"
+        VERBATIM
+    )
+    add_dependencies(savlink-node savlink-ethernet-fallback-helper)
     find_path(WINFSP_INCLUDE_DIR
         NAMES winfsp/winfsp.h
         PATHS
@@ -62,11 +70,14 @@ if(WIN32)
     )
     target_include_directories(savlink-node SYSTEM PRIVATE "${WINFSP_INCLUDE_DIR}")
     target_link_libraries(savlink-node PRIVATE
-        iphlpapi ws2_32 bcrypt crypt32 secur32 ncrypt "${WINFSP_LIBRARY}"
+        iphlpapi ws2_32 bcrypt crypt32 secur32 ncrypt shell32 "${WINFSP_LIBRARY}"
     )
     add_custom_command(TARGET savlink-node POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${WINFSP_RUNTIME_DLL}" "$<TARGET_FILE_DIR:savlink-node>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/SavLink-EthernetFallback.ps1"
+            "$<TARGET_FILE_DIR:savlink-node>/SavLink-EthernetFallback.ps1"
         VERBATIM
     )
 
@@ -167,6 +178,9 @@ file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/trusted-peers-test-data")
 enable_testing()
 add_test(NAME savlink_version COMMAND savlink-node --version)
 add_test(NAME savlink_interface_inspection COMMAND savlink-node --interfaces)
+if(WIN32)
+    add_test(NAME savlink_ethernet_diagnostics COMMAND savlink-node --ethernet-diagnose)
+endif()
 add_test(NAME trusted_peers_registry COMMAND trusted-peers-test)
 add_test(NAME protocol_frame_codec COMMAND protocol-test)
 add_test(NAME filesystem_payload_schemas COMMAND filesystem-protocol-test)
@@ -197,6 +211,12 @@ if(WIN32)
                 -ExePath $<TARGET_FILE:savlink-node>
         )
         set_tests_properties(winfsp_readonly_mount PROPERTIES TIMEOUT 90)
+        add_test(NAME ethernet_fallback_safety
+            COMMAND ${SAVLINK_POWERSHELL_EXECUTABLE} -NoProfile -ExecutionPolicy Bypass
+                -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/windows_ethernet_fallback_safety_test.ps1
+                -HelperPath ${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/SavLink-EthernetFallback.ps1
+        )
+        set_tests_properties(ethernet_fallback_safety PROPERTIES TIMEOUT 30)
     endif()
 endif()
 
@@ -205,17 +225,20 @@ endif()
 # so the existing executable and its mount behavior remain available as fallback.
 option(SAVLINK_BUILD_QT_DESKTOP "Build the Qt 6 SavLink desktop dashboard" OFF)
 if(WIN32 AND SAVLINK_BUILD_QT_DESKTOP)
+    enable_language(RC)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets)
 
     add_executable(savlink-desktop WIN32
         apps/windows/qt_main.cpp
         src/trusted_peers.cpp
+        platform/windows/network_interfaces.cpp
+        apps/windows/assets/savlink.rc
     )
     target_include_directories(savlink-desktop PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
     target_compile_features(savlink-desktop PRIVATE cxx_std_20)
-    target_link_libraries(savlink-desktop PRIVATE Qt6::Widgets user32)
+    target_link_libraries(savlink-desktop PRIVATE Qt6::Widgets user32 iphlpapi ws2_32 shell32)
     add_dependencies(savlink-desktop savlink-node)
 
     add_custom_command(TARGET savlink-desktop POST_BUILD
@@ -223,6 +246,10 @@ if(WIN32 AND SAVLINK_BUILD_QT_DESKTOP)
             "$<TARGET_FILE:savlink-node>" "$<TARGET_FILE_DIR:savlink-desktop>"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${WINFSP_RUNTIME_DLL}" "$<TARGET_FILE_DIR:savlink-desktop>"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:savlink-desktop>/assets"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/apps/windows/assets/savlink.svg"
+            "$<TARGET_FILE_DIR:savlink-desktop>/assets/savlink.svg"
         VERBATIM
     )
 
