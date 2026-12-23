@@ -217,6 +217,12 @@ if(WIN32)
                 -HelperPath ${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/SavLink-EthernetFallback.ps1
         )
         set_tests_properties(ethernet_fallback_safety PROPERTIES TIMEOUT 30)
+        add_test(NAME windows_identity_state_directory
+            COMMAND ${SAVLINK_POWERSHELL_EXECUTABLE} -NoProfile -ExecutionPolicy Bypass
+                -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/windows_identity_state_directory_test.ps1
+                -ExePath $<TARGET_FILE:savlink-node>
+        )
+        set_tests_properties(windows_identity_state_directory PROPERTIES TIMEOUT 30)
     endif()
 endif()
 
@@ -231,6 +237,7 @@ if(WIN32 AND SAVLINK_BUILD_QT_DESKTOP)
     add_executable(savlink-desktop WIN32
         apps/windows/qt_main.cpp
         src/trusted_peers.cpp
+        src/device_identity.cpp
         platform/windows/network_interfaces.cpp
         apps/windows/assets/savlink.rc
     )
@@ -238,7 +245,7 @@ if(WIN32 AND SAVLINK_BUILD_QT_DESKTOP)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
     target_compile_features(savlink-desktop PRIVATE cxx_std_20)
-    target_link_libraries(savlink-desktop PRIVATE Qt6::Widgets user32 iphlpapi ws2_32 shell32)
+    target_link_libraries(savlink-desktop PRIVATE Qt6::Widgets user32 iphlpapi ws2_32 shell32 bcrypt crypt32)
     add_dependencies(savlink-desktop savlink-node)
 
     add_custom_command(TARGET savlink-desktop POST_BUILD

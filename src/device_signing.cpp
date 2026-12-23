@@ -1,4 +1,5 @@
 #include "savlink/device_signing.hpp"
+#include "savlink/state_dir.hpp"
 
 #include <algorithm>
 #include <array>
@@ -55,7 +56,7 @@ namespace
 
     std::vector<unsigned char> load_private_blob()
     {
-        std::ifstream in(std::filesystem::path{".savlink"} / "signing-key", std::ios::binary);
+        std::ifstream in(savlink::state_directory() / "signing-key", std::ios::binary);
         if (!in) throw std::runtime_error("SavLink signing key is missing; initialize device identity first");
         std::vector<unsigned char> encrypted((std::istreambuf_iterator<char>(in)), {});
         DATA_BLOB input{static_cast<DWORD>(encrypted.size()), encrypted.data()}, output{};
@@ -77,7 +78,7 @@ namespace
 #else
     EVP_PKEY* load_private_key()
     {
-        std::ifstream in(std::filesystem::path{".savlink"} / "signing-key", std::ios::binary);
+        std::ifstream in(savlink::state_directory() / "signing-key", std::ios::binary);
         if (!in) throw std::runtime_error("SavLink signing key is missing; initialize device identity first");
         std::vector<unsigned char> der((std::istreambuf_iterator<char>(in)), {});
         const unsigned char* cursor = der.data();

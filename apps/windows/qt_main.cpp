@@ -6,6 +6,7 @@
 #include <vector>
 #include <algorithm>
 #include <memory>
+#include <stdexcept>
 
 #include <QApplication>
 #include <QClipboard>
@@ -43,6 +44,7 @@
 #include <QCheckBox>
 
 #include "savlink/trusted_peers.hpp"
+#include "savlink/device_identity.hpp"
 #include "savlink/network_interfaces.hpp"
 
 namespace {
@@ -95,6 +97,15 @@ public:
                     QStringLiteral("Existing device identity could not be migrated: %1")
                         .arg(QString::fromStdString(migrationError.message())));
         }
+        // All desktop-launched node processes inherit this absolute identity path.
+        // Signing and identity creation must never depend on a child process working directory.
+        if (_wputenv_s(L"SAVLINK_HOME", userData.c_str()) != 0)
+            throw std::runtime_error("Could not configure the SavLink identity directory");
+        std::filesystem::create_directories(userData);
+        const auto identity = savlink::identity::load_or_create_identity();
+        if (identity.device_id.empty() || identity.signing_public_key_hex.empty())
+            throw std::runtime_error("SavLink device identity initialization was incomplete");
+
         std::filesystem::current_path(projectDir);
         setWindowTitle(QStringLiteral("SavLink | Connected Storage"));
         const auto logoPath = appDir / L"assets" / L"savlink.svg";
@@ -1547,9 +1558,15 @@ int main(int argc, char* argv[]) {
     app.setApplicationName(QStringLiteral("SavLink"));
 #endif
     app.setOrganizationName(QStringLiteral("SavLink"));
-    SavLinkWindow window;
-    window.show();
-    const int result = app.exec();
+    int result = 1;
+    try {
+        SavLinkWindow window;
+        window.show();
+        result = app.exec();
+    } catch (const std::exception& error) {
+        QMessageBox::critical(nullptr, QStringLiteral("SavLink startup failed"),
+            QString::fromUtf8(error.what()));
+    }
     ReleaseMutex(instanceMutex);
     CloseHandle(instanceMutex);
     return result;
