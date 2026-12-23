@@ -30,6 +30,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -250,7 +253,7 @@ namespace
             {
                 char status_hex[16]{};
                 std::snprintf(status_hex, sizeof(status_hex), "0x%08lx", static_cast<unsigned long>(status));
-                std::cerr << "[TLS-DIAG] role=" << (server ? "server" : "client")
+                if (std::getenv("SAVLINK_DEBUG")) std::cerr << "[TLS-DIAG] role=" << (server ? "server" : "client")
                           << " round=" << (round + 1)
                           << " input_bytes=" << (first ? 0 : incoming.size())
                           << " status=" << status_hex
@@ -295,7 +298,7 @@ namespace
                         "; WSAGetLastError=" + std::to_string(socket_error) +
                         "; buffered_input=" + std::to_string(incoming.size()));
                 }
-                std::cerr << "[TLS-DIAG] role=" << (server ? "server" : "client")
+                if (std::getenv("SAVLINK_DEBUG")) std::cerr << "[TLS-DIAG] role=" << (server ? "server" : "client")
                           << " recv_after_round=" << (round + 1) << " bytes=" << n << "\n";
                 incoming.insert(incoming.end(), chunk.begin(), chunk.begin() + n);
                 first = false;
@@ -936,7 +939,9 @@ namespace savlink::secure
 
         savlink::protocol::Frame call(savlink::protocol::Opcode opcode,
                                       const std::vector<std::uint8_t>& payload = {},
-                                      bool allow_reconnect_retry = false)
+                                      bool allow_reconnect_retry = false,
+                                      std::uint64_t required_generation = 0,
+                                      std::uint64_t* used_generation = nullptr)
         {
             std::lock_guard lock(mutex);
             if (closed)
@@ -944,6 +949,9 @@ namespace savlink::secure
 
             for (int attempt = 0; attempt < 2; ++attempt)
             {
+                // A server handle is meaningless on any other connection: never send it there.
+                if (required_generation && (!tls || session_generation != required_generation))
+                    throw std::runtime_error("Unknown or closed session file handle (connection was reset)");
                 if (!tls)
                     connect_session();
 
@@ -962,6 +970,7 @@ namespace savlink::secure
                         throw RemoteError(std::string(response.payload.begin(), response.payload.end()));
                     if (response.opcode != savlink::protocol::Opcode::response)
                         throw std::runtime_error("Remote filesystem returned an invalid response opcode");
+                    if (used_generation) *used_generation = session_generation;
                     return response;
                 }
                 catch (const RemoteError&)
@@ -1053,22 +1062,25 @@ namespace savlink::secure
     {
         const bool retry_safe = request.access == fsproto::AccessMode::read &&
             request.create == fsproto::CreateMode::open_existing;
-        return fsproto::decode_handle(impl_->call(protocol::Opcode::open,
-            fsproto::encode_open(request), retry_safe).payload).handle;
+        std::uint64_t generation = 0;
+        const auto handle = fsproto::decode_handle(impl_->call(protocol::Opcode::open,
+            fsproto::encode_open(request), retry_safe, 0, &generation).payload).handle;
+        if (handle > 0xffffffffULL) throw std::runtime_error("Remote file handle is out of range");
+        return (generation << 32) | handle;
     }
 
     std::vector<std::uint8_t> RemoteFilesystemClient::read(std::uint64_t handle,
         std::uint64_t offset, std::uint32_t length)
     {
         return impl_->call(protocol::Opcode::read,
-            fsproto::encode_read({handle, offset, length})).payload;
+            fsproto::encode_read({handle & 0xffffffffULL, offset, length}), false, handle >> 32).payload;
     }
 
     std::uint32_t RemoteFilesystemClient::write(std::uint64_t handle,
         std::uint64_t offset, const std::vector<std::uint8_t>& bytes)
     {
         const auto payload = impl_->call(protocol::Opcode::write,
-            fsproto::encode_write({handle, offset, bytes})).payload;
+            fsproto::encode_write({handle & 0xffffffffULL, offset, bytes}), false, handle >> 32).payload;
         std::size_t pos = 0;
         const auto written = take_u32(payload, pos);
         if (pos != payload.size()) throw std::runtime_error("Invalid remote WRITE acknowledgement");
@@ -1077,12 +1089,12 @@ namespace savlink::secure
 
     void RemoteFilesystemClient::flush(std::uint64_t handle)
     {
-        (void)impl_->call(protocol::Opcode::flush, fsproto::encode_handle({handle}));
+        (void)impl_->call(protocol::Opcode::flush, fsproto::encode_handle({handle & 0xffffffffULL}), false, handle >> 32);
     }
 
     void RemoteFilesystemClient::close(std::uint64_t handle)
     {
-        (void)impl_->call(protocol::Opcode::close, fsproto::encode_handle({handle}));
+        (void)impl_->call(protocol::Opcode::close, fsproto::encode_handle({handle & 0xffffffffULL}), false, handle >> 32);
     }
 
     void RemoteFilesystemClient::make_directory(const std::string& path)
@@ -1106,14 +1118,20 @@ namespace savlink::secure
         std::uint64_t length, bool exclusive)
     {
         (void)impl_->call(protocol::Opcode::lock,
-            fsproto::encode_lock({handle, offset, length, exclusive}));
+            fsproto::encode_lock({handle & 0xffffffffULL, offset, length, exclusive}), false, handle >> 32);
     }
 
     void RemoteFilesystemClient::unlock(std::uint64_t handle, std::uint64_t offset,
         std::uint64_t length)
     {
         (void)impl_->call(protocol::Opcode::unlock,
-            fsproto::encode_lock({handle, offset, length, false}));
+            fsproto::encode_lock({handle & 0xffffffffULL, offset, length, false}), false, handle >> 32);
+    }
+
+    bool RemoteFilesystemClient::handle_is_current(std::uint64_t handle) const noexcept
+    {
+        std::lock_guard lock(impl_->mutex);
+        return handle && impl_->tls && (handle >> 32) == impl_->session_generation;
     }
 
     std::uint64_t RemoteFilesystemClient::session_generation() const noexcept
@@ -1226,10 +1244,23 @@ namespace savlink::secure
                             std::lock_guard setup_lock(tls_setup_mutex);
                             certificate = std::make_unique<EphemeralCertificate>();
                             credentials = std::make_unique<Credentials>(true, certificate->get());
+                        }
+                        {
+                            // Unauthenticated peers get 30 seconds in total.
+                            std::mutex deadline_mutex;
+                            std::condition_variable_any deadline_cv;
+                            std::jthread watchdog([&, s = connection.get()](std::stop_token stop) {
+                                std::unique_lock lock(deadline_mutex);
+                                deadline_cv.wait_for(lock, stop, std::chrono::seconds(30), [] { return false; });
+                                if (!stop.stop_requested()) shutdown(s, SD_BOTH);
+                            });
                             tls_handshake(connection.get(), true, *credentials, context);
                             tls = std::make_unique<TlsStream>(connection.get(), context.get());
                             authenticate(*tls, context.get(), true);
                         }
+                        const DWORD idle_timeout = 600000;
+                        setsockopt(connection.get(), SOL_SOCKET, SO_RCVTIMEO,
+                                   reinterpret_cast<const char*>(&idle_timeout), sizeof(idle_timeout));
                         serve_filesystem(*tls, approved_root, allow_write);
                         send_close_notify(connection.get(), true, *credentials, context);
                     }

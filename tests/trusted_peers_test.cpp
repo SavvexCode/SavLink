@@ -48,10 +48,10 @@ int main()
         require(peers.size() == 1 && peers[0].public_key_hex == public_key,
                 "paired public key should be persisted");
 
-        savlink::trust::trust_peer(id, fingerprint, public_key, "MyPhone");
+        savlink::trust::trust_peer(id, fingerprint, public_key, "My Phone - Laptop");
         peers = savlink::trust::list_trusted_peers();
-        require(peers.size() == 1 && peers[0].name == "MyPhone",
-                "same key should allow label update");
+        require(peers.size() == 1 && peers[0].name == "My Phone - Laptop",
+                "same key should allow persistent names containing spaces");
 
         require_throws([&] {
             savlink::trust::trust_peer(id, std::string(64, 'd'), public_key, "Phone");
@@ -61,8 +61,8 @@ int main()
         }, "public-key replacement must be rejected");
         require_throws([&] { savlink::trust::trust_peer("bad-id", fingerprint, "Phone"); },
                        "malformed device ID must be rejected");
-        require_throws([&] { savlink::trust::trust_peer(id, fingerprint, "two words"); },
-                       "whitespace in label must be rejected");
+        require_throws([&] { savlink::trust::trust_peer(id, fingerprint, "two\twords"); },
+                       "tabs in label must be rejected");
         require_throws([&] {
             savlink::trust::trust_peer(std::string(32, 'e'), fingerprint, "not-a-public-key", "Phone");
         }, "malformed public key must be rejected");

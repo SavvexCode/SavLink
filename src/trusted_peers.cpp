@@ -1,4 +1,5 @@
 #include "savlink/trusted_peers.hpp"
+#include "savlink/state_dir.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -19,8 +20,10 @@
 
 namespace
 {
-    const std::filesystem::path trust_file =
-        std::filesystem::path{".savlink"} / "trusted-peers.txt";
+    std::filesystem::path trust_file_path()
+    {
+        return savlink::state_directory() / "trusted-peers.txt";
+    }
 
     bool is_hex(const std::string& value, std::size_t expected)
     {
@@ -35,8 +38,39 @@ namespace
         return is_hex(value, 130) && value.starts_with("04");
     }
 
+    // Device names are stored as hex so spaces and other normal display
+    // characters cannot break the whitespace-delimited registry format.
+    std::string encode_name(const std::string& value)
+    {
+        static constexpr char digits[] = "0123456789abcdef";
+        std::string encoded = "hex:";
+        encoded.reserve(4 + value.size() * 2);
+        for (unsigned char byte : value) {
+            encoded.push_back(digits[byte >> 4]);
+            encoded.push_back(digits[byte & 0x0f]);
+        }
+        return encoded;
+    }
+
+    std::string decode_name(const std::string& value)
+    {
+        if (!value.starts_with("hex:")) return value; // Existing records remain readable.
+        const std::string hex = value.substr(4);
+        if ((hex.size() & 1U) != 0 ||
+            !std::all_of(hex.begin(), hex.end(), [](unsigned char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            }))
+            throw std::runtime_error("Trusted-device name encoding is malformed");
+        std::string decoded;
+        decoded.reserve(hex.size() / 2);
+        for (std::size_t i = 0; i < hex.size(); i += 2)
+            decoded.push_back(static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+        return decoded;
+    }
+
     std::vector<savlink::trust::TrustedPeer> read_records()
     {
+        const auto trust_file = trust_file_path();
         std::vector<savlink::trust::TrustedPeer> peers;
         if (!std::filesystem::exists(trust_file)) return peers;
 
@@ -73,6 +107,7 @@ namespace
                 throw std::runtime_error("Trusted-device database is malformed; it was not overwritten");
             }
 
+            peer.name = decode_name(peer.name);
             if (!is_hex(peer.device_id, 32) || !is_hex(peer.fingerprint, 64) ||
                 (!peer.public_key_hex.empty() && !valid_public_key(peer.public_key_hex)) ||
                 peer.name.empty() || peer.name.size() > 64)
@@ -92,6 +127,7 @@ namespace
 
     void write_records(const std::vector<savlink::trust::TrustedPeer>& peers)
     {
+        const auto trust_file = trust_file_path();
         std::filesystem::create_directories(trust_file.parent_path());
         const auto temporary = trust_file.string() + ".tmp";
         {
@@ -100,7 +136,7 @@ namespace
             for (const auto& peer : peers)
                 output << peer.device_id << ' ' << peer.fingerprint << ' '
                        << (peer.public_key_hex.empty() ? "-" : peer.public_key_hex)
-                       << ' ' << peer.name << '\n';
+                       << ' ' << encode_name(peer.name) << '\n';
             output.flush();
             if (!output)
             {
@@ -146,8 +182,8 @@ namespace
         if (!public_key_hex.empty() && !valid_public_key(public_key_hex))
             throw std::invalid_argument("Public key must be a 65-byte uncompressed P-256 point in lowercase hex");
         if (name.empty() || name.size() > 64 ||
-            name.find_first_of(" \t\r\n") != std::string::npos)
-            throw std::invalid_argument("Device name must be 1-64 characters without whitespace");
+            name.find_first_of("\t\r\n") != std::string::npos)
+            throw std::invalid_argument("Device name must be 1-64 characters and cannot contain tabs or line breaks");
     }
 }
 

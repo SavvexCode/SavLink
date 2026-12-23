@@ -53,6 +53,7 @@ try {
     [IO.File]::WriteAllText($approval, "YES" + [char]13 + [char]10, [Text.Encoding]::ASCII)
 
     foreach ($device in @($a, $b)) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $device ".savlink") | Out-Null
         $init = Start-Process -FilePath (Join-Path $device "savlink-node.exe") -ArgumentList @("--crypto-self-test") -WorkingDirectory $device -PassThru -Wait -NoNewWindow
         if ($init.ExitCode -ne 0) { throw "Identity initialization failed in $device" }
     }

@@ -17,6 +17,7 @@
 #include <QListWidget>
 #include <QListWidgetItem>
 #include <QLineEdit>
+#include <QSignalBlocker>
 #include <QComboBox>
 #include <QStackedWidget>
 #include <QVBoxLayout>
@@ -38,6 +39,8 @@
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QSettings>
+#include <QCheckBox>
 
 #include "savlink/trusted_peers.hpp"
 #include "savlink/network_interfaces.hpp"
@@ -104,6 +107,9 @@ public:
         pollTimer->setInterval(250);
         connect(pollTimer, &QTimer::timeout, this, [this] { pollSessions(); pollSharing(); });
         pollTimer->start();
+        QSettings settings;
+        if (settings.value(QStringLiteral("network/autoListenForPairing"), false).toBool())
+            QTimer::singleShot(700, this, [this] { startWindowsPairingListener(); });
     }
 
 protected:
@@ -158,6 +164,8 @@ private:
     QLabel* mountedCount{};
     QLabel* statusLabel{};
     QLineEdit* renameEdit{};
+    std::string renameEditDeviceId;
+    bool renameDirty{};
     QComboBox* driveBox{};
     QPushButton* mountButton{};
     QStackedWidget* pages{};
@@ -166,6 +174,7 @@ private:
     QPushButton* sharesNav{};
     QPushButton* settingsNav{};
     QLabel* shareFolderLabel{};
+    QListWidget* sharedFolderList{};
     QLabel* shareStateLabel{};
     QLabel* pairingAddressLabel{};
     QPushButton* chooseFolderButton{};
@@ -327,8 +336,7 @@ private:
         QVector<quint32> indices;
         for (const auto& value : adapters) {
             const auto item = value.toObject();
-            if (!restore && (item.value(QStringLiteral("Status")).toString() != QStringLiteral("Up") ||
-                             !item.value(QStringLiteral("IPv4")).toString().isEmpty()))
+            if (!restore && item.value(QStringLiteral("Status")).toString() != QStringLiteral("Up"))
                 continue;
             const auto index = item.value(QStringLiteral("ifIndex")).toInt();
             if (index <= 0) continue;
@@ -342,7 +350,7 @@ private:
             QMessageBox::information(this, QStringLiteral("No eligible Ethernet adapter"),
                 restore
                     ? QStringLiteral("No physical Ethernet adapter was found.")
-                    : QStringLiteral("No physical Ethernet adapter is link-up with no usable IPv4 address. If Windows already assigned an APIPA 169.254.x.x address, normal direct-link networking should be diagnosed first; SavLink will not replace an existing address automatically. Connect the cable and check the adapter before retrying."));
+                    : QStringLiteral("No physical Ethernet adapter is currently link-up. Connect the cable between the PCs, wait for the adapter to show Connected, then retry. SavLink adds a temporary address without replacing the adapter's existing IPv4, DHCP, gateway or DNS settings."));
             return;
         }
 
@@ -363,24 +371,16 @@ private:
             arguments << QStringLiteral("--ethernet-fallback-restore")
                       << QString::number(interfaceIndex);
         } else {
-            const QString role = QInputDialog::getItem(this,
-                QStringLiteral("Choose this PC's direct-link role"),
-                QStringLiteral("Use Primary on one PC and Secondary on the other."),
-                {QStringLiteral("Primary — 192.168.254.1/24"),
-                 QStringLiteral("Secondary — 192.168.254.2/24")}, 0, false, &accepted);
-            if (!accepted) return;
-            const QString roleName = role.startsWith(QStringLiteral("Primary"))
-                ? QStringLiteral("Primary") : QStringLiteral("Secondary");
             const auto answer = QMessageBox::warning(this,
-                QStringLiteral("Confirm temporary Ethernet address"),
-                QStringLiteral("SavLink will add %1 to the selected physical Ethernet adapter. "
-                    "This is a temporary address; the existing DHCP mode, gateway, DNS and other addresses are not intentionally changed. "
-                    "Both PCs must use opposite roles. You can restore the temporary address from this screen.")
-                    .arg(role),
+                QStringLiteral("Set up direct Ethernet"),
+                QStringLiteral("SavLink will choose a random unused address from 192.168.100.1–192.168.100.254 "
+                    "and add it to the selected physical Ethernet adapter. Do this on both PCs. "
+                    "Each PC chooses independently; existing DHCP, gateway, DNS and other addresses are preserved. "
+                    "Windows will ask for administrator approval. You can restore SavLink's temporary address later."),
                 QMessageBox::Apply | QMessageBox::Cancel, QMessageBox::Cancel);
             if (answer != QMessageBox::Apply) return;
             arguments << QStringLiteral("--ethernet-fallback-apply")
-                      << QString::number(interfaceIndex) << roleName;
+                      << QString::number(interfaceIndex);
         }
 
         QProcess helper;
@@ -472,6 +472,17 @@ private:
             QMessageBox::information(this, QStringLiteral("Pairing address for this PC"),
                 QStringLiteral("Leave this listener running. The other PC can discover this computer automatically. "
                     "Both computers must approve the identity check.\n\nActive network addresses:\n%1").arg(addresses));
+            const auto setup = QMessageBox::question(this,
+                QStringLiteral("Direct Ethernet setup"),
+                QStringLiteral("Are these PCs connected directly by Ethernet without a router? "
+                    "Choose Yes to let SavLink assign this PC a random unused 192.168.100.1–254 address. "
+                    "Do the same on the other PC. Choose No if both PCs are already on a working local network."),
+                QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel, QMessageBox::No);
+            if (setup == QMessageBox::Cancel) return;
+            if (setup == QMessageBox::Yes) {
+                runEthernetFallback(false);
+                if (!ethernetFallbackActive) return;
+            }
             startWindowsPairingListener();
         });
         layout->addWidget(panel);
@@ -516,6 +527,14 @@ private:
             content->addWidget(sectionTitle);
             content->addWidget(detail);
         };
+        auto* autoListen = new QCheckBox(QStringLiteral("Automatically listen for incoming PC pairing requests when SavLink starts"));
+        QSettings settings;
+        autoListen->setChecked(settings.value(QStringLiteral("network/autoListenForPairing"), false).toBool());
+        connect(autoListen, &QCheckBox::toggled, this, [](bool enabled) {
+            QSettings preferences;
+            preferences.setValue(QStringLiteral("network/autoListenForPairing"), enabled);
+        });
+        content->addWidget(autoListen);
         addSection(QStringLiteral("DEVICE IDENTITY"),
             QStringLiteral("Your device identity and trusted-device list are stored in your Windows user profile. They are preserved across application updates."));
         addSection(QStringLiteral("NETWORK SECURITY"),
@@ -523,7 +542,7 @@ private:
         addSection(QStringLiteral("FILE EXPLORER INTEGRATION"),
             QStringLiteral("WinFsp provides the Windows filesystem driver used for mounted SavLink drives. SavLink Setup checks for it and installs it when needed."));
         addSection(QStringLiteral("SHARING PERMISSIONS"),
-            QStringLiteral("Shared folders are read only in this release. Stop sharing at any time from Shared folders. Closing SavLink also stops its sharing service."));
+            QStringLiteral("Shared folders are read only in this release. Saved folder selections persist in this Windows profile; active sharing stops when SavLink closes."));
         addSection(QStringLiteral("THIRD-PARTY SOFTWARE"),
             QStringLiteral("WinFsp - Windows File System Proxy. Copyright (C) Bill Zissimopoulos. https://github.com/winfsp/winfsp"));
         layout->addWidget(panel);
@@ -644,17 +663,31 @@ private:
         safety->setWordWrap(true);
         panelLayout->addWidget(safety);
 
-        shareFolderLabel = new QLabel(QStringLiteral("No folder selected"));
+        sharedFolderList = new QListWidget;
+        sharedFolderList->setMinimumHeight(120);
+        QSettings shareSettings;
+        const QStringList savedFolders = shareSettings.value(QStringLiteral("sharing/folders")).toStringList();
+        for (const auto& folder : savedFolders)
+            if (QDir(folder).exists()) sharedFolderList->addItem(folder);
+        if (sharedFolderList->count() > 0) {
+            sharedFolderList->setCurrentRow(0);
+            selectedShareFolder = sharedFolderList->currentItem()->text();
+        }
+        panelLayout->addWidget(sharedFolderList);
+        shareFolderLabel = new QLabel(selectedShareFolder.isEmpty()
+            ? QStringLiteral("No folder selected") : selectedShareFolder);
         shareFolderLabel->setObjectName(QStringLiteral("muted"));
         shareFolderLabel->setWordWrap(true);
         shareFolderLabel->setMinimumHeight(42);
         panelLayout->addWidget(shareFolderLabel);
 
         auto* actions = new QHBoxLayout;
-        chooseFolderButton = actionButton(QStringLiteral("Choose folder"));
+        chooseFolderButton = actionButton(QStringLiteral("Add folder"));
+        auto* removeFolderButton = actionButton(QStringLiteral("Remove selected"));
         startShareButton = actionButton(QStringLiteral("Start sharing"), true);
         stopShareButton = actionButton(QStringLiteral("Stop sharing"));
         actions->addWidget(chooseFolderButton);
+        actions->addWidget(removeFolderButton);
         actions->addWidget(startShareButton);
         actions->addWidget(stopShareButton);
         actions->addStretch();
@@ -668,7 +701,7 @@ private:
 
         auto* note = new QLabel(QStringLiteral(
             "Security note: SavLink's authenticated LAN server verifies trusted device identities. "
-            "Only choose folders whose contents you intend to make available. Sharing stops when this window closes."));
+            "Saved folders remain in this manager after closing SavLink; active sharing stops when the window closes."));
         note->setObjectName(QStringLiteral("muted"));
         note->setWordWrap(true);
         layout->addWidget(note);
@@ -681,14 +714,44 @@ private:
                 setStatus(QStringLiteral("Stop the current share before changing its folder."));
                 return;
             }
-            selectedShareFolder = QDir::cleanPath(folder);
-            shareFolderLabel->setText(selectedShareFolder);
-            shareStateLabel->setText(QStringLiteral("Ready to share  |  Read only"));
-            startShareButton->setEnabled(true);
+            const QString cleanFolder = QDir::cleanPath(folder);
+            for (int i = 0; i < sharedFolderList->count(); ++i)
+                if (sharedFolderList->item(i)->text().compare(cleanFolder, Qt::CaseInsensitive) == 0) {
+                    sharedFolderList->setCurrentRow(i);
+                    return;
+                }
+            sharedFolderList->addItem(cleanFolder);
+            sharedFolderList->setCurrentRow(sharedFolderList->count() - 1);
+            QStringList folders;
+            for (int i = 0; i < sharedFolderList->count(); ++i) folders << sharedFolderList->item(i)->text();
+            QSettings settings;
+            settings.setValue(QStringLiteral("sharing/folders"), folders);
+        });
+        connect(sharedFolderList, &QListWidget::currentTextChanged, this, [this](const QString& folder) {
+            selectedShareFolder = folder;
+            shareFolderLabel->setText(folder.isEmpty() ? QStringLiteral("No folder selected") : folder);
+            shareStateLabel->setText(folder.isEmpty() ? QStringLiteral("Not sharing") : QStringLiteral("Saved  |  Ready to share read only"));
+            startShareButton->setEnabled(!folder.isEmpty() && !shareSession.process);
+        });
+        connect(removeFolderButton, &QPushButton::clicked, this, [this] {
+            auto* item = sharedFolderList->currentItem();
+            if (!item) return;
+            if (shareSession.process && selectedShareFolder == item->text()) {
+                setStatus(QStringLiteral("Stop sharing this folder before removing it from the manager."));
+                return;
+            }
+            delete sharedFolderList->takeItem(sharedFolderList->row(item));
+            QStringList folders;
+            for (int i = 0; i < sharedFolderList->count(); ++i) folders << sharedFolderList->item(i)->text();
+            QSettings settings;
+            settings.setValue(QStringLiteral("sharing/folders"), folders);
+            selectedShareFolder = sharedFolderList->currentItem() ? sharedFolderList->currentItem()->text() : QString();
+            shareFolderLabel->setText(selectedShareFolder.isEmpty() ? QStringLiteral("No folder selected") : selectedShareFolder);
+            startShareButton->setEnabled(!selectedShareFolder.isEmpty() && !shareSession.process);
         });
         connect(startShareButton, &QPushButton::clicked, this, [this] { startSharing(); });
         connect(stopShareButton, &QPushButton::clicked, this, [this] { stopSharing(true); });
-        startShareButton->setEnabled(false);
+        startShareButton->setEnabled(!selectedShareFolder.isEmpty());
         stopShareButton->setEnabled(false);
         return page;
     }
@@ -895,6 +958,7 @@ private:
         detail->addWidget(renameLabel);
         renameEdit = new QLineEdit;
         renameEdit->setPlaceholderText(QStringLiteral("e.g. Bedroom-PC"));
+        connect(renameEdit, &QLineEdit::textEdited, this, [this] { renameDirty = true; });
         detail->addWidget(renameEdit);
         auto* rename = actionButton(QStringLiteral("Save device name"));
         detail->addWidget(rename);
@@ -1161,6 +1225,8 @@ private:
             selectedId->setText(QStringLiteral("No trusted devices yet. Pair a device to get started."));
             selectedFingerprint->clear();
             renameEdit->clear();
+            renameEditDeviceId.clear();
+            renameDirty = false;
             mountButton->setText(QStringLiteral("Mount in File Explorer"));
             mountButton->setEnabled(false);
         }
@@ -1177,7 +1243,13 @@ private:
         selectedName->setText(displayName(peer));
         selectedId->setText(QStringLiteral("Device ID\n%1").arg(QString::fromStdString(peer.device_id)));
         selectedFingerprint->setText(QStringLiteral("SHA256 fingerprint\n%1").arg(QString::fromStdString(peer.fingerprint)));
-        renameEdit->setText(peer.name.rfind("peer-", 0) == 0 ? QString() : QString::fromStdString(peer.name));
+        if (renameEditDeviceId != peer.device_id || !renameDirty) {
+            renameEditDeviceId = peer.device_id;
+            renameDirty = false;
+            const QSignalBlocker blocker(renameEdit);
+            renameEdit->setText(peer.name.rfind("peer-", 0) == 0
+                ? QString() : QString::fromStdString(peer.name));
+        }
         const QString drive = suggestedDrive(peer.device_id);
         const int driveIndex = driveBox->findText(drive);
         if (driveIndex >= 0) driveBox->setCurrentIndex(driveIndex);
@@ -1198,8 +1270,8 @@ private:
             return;
         }
         for (const QChar ch : name) {
-            if (!(ch.isLetterOrNumber() || ch == QLatin1Char('-') || ch == QLatin1Char('_'))) {
-                setStatus(QStringLiteral("Use letters, numbers, hyphens or underscores."));
+            if (!(ch.isLetterOrNumber() || ch.isSpace() || ch == QLatin1Char('-') || ch == QLatin1Char('_'))) {
+                setStatus(QStringLiteral("Use letters, numbers, spaces, hyphens or underscores."));
                 return;
             }
         }
@@ -1207,10 +1279,14 @@ private:
         try {
             savlink::trust::trust_peer(peer.device_id, peer.fingerprint,
                 peer.public_key_hex, name.toStdString());
+            renameDirty = false;
             refreshPeers();
+            const QSignalBlocker blocker(renameEdit);
+            renameEdit->setText(name);
             setStatus(QStringLiteral("Device name saved."));
-        } catch (const std::exception&) {
-            setStatus(QStringLiteral("Could not save the device name."));
+        } catch (const std::exception& error) {
+            setStatus(QStringLiteral("Could not save the device name: %1")
+                .arg(QString::fromUtf8(error.what())));
         }
     }
 
@@ -1339,14 +1415,13 @@ private:
                     : QStringLiteral("A mount worker stopped. Check the SavLink drive log for details."));
                 continue;
             }
-            constexpr ULONGLONG graceMs = 12000;
+            constexpr ULONGLONG graceMs = 30000;
             if (it->unmount_requested_at && !it->unmount_warned &&
                 now - it->unmount_requested_at >= graceMs) {
                 it->unmount_warned = true;
-                if (TerminateProcess(it->process, ERROR_TIMEOUT))
-                    setStatus(QStringLiteral("Unmount exceeded 12 seconds. The isolated worker was stopped; active transfers may be interrupted."));
-                else
-                    setStatus(QStringLiteral("Unmount is taking longer than expected. Still monitoring the worker."));
+                // Never kill a mounted filesystem worker automatically: Windows may
+                // still be releasing open handles. Keep monitoring and report honestly.
+                setStatus(QStringLiteral("Unmount is still waiting for Windows to release open handles. The worker remains alive; try closing Explorer windows using this drive."));
             }
             ++it;
         }

@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <filesystem>
 #include <cstdint>
 #include <array>
 #include <cstdlib>
@@ -168,7 +170,7 @@ namespace
         std::cout << "  --interfaces                 Inspect local IPv4 interfaces\n";
 #ifdef _WIN32
         std::cout << "  --ethernet-diagnose          Inspect Ethernet adapters without changing settings\n";
-        std::cout << "  --ethernet-fallback-apply index Primary|Secondary  Request temporary direct-link IP (UAC)\n";
+        std::cout << "  --ethernet-fallback-apply index  Assign a random unused 192.168.100.1-254 address (UAC)\n";
         std::cout << "  --ethernet-fallback-restore index                  Remove SavLink temporary IP (UAC)\n";
         std::cout << "  --ethernet-fallback-restore-all                    Recover all SavLink temporary IPs (UAC)\n";
 #endif
@@ -210,8 +212,22 @@ namespace
     }
 }
 
+// Without a local .savlink folder, use the desktop app's identity.
+static void use_app_identity()
+{
+#ifdef _WIN32
+    if (_wgetenv(L"SAVLINK_HOME") || std::filesystem::exists(".savlink")) return;
+    if (const wchar_t* local = _wgetenv(L"LOCALAPPDATA"))
+    {
+        const auto shared = std::filesystem::path(local) / L"SavLink" / L"SavLink" / L".savlink";
+        if (std::filesystem::exists(shared)) _wputenv_s(L"SAVLINK_HOME", shared.c_str());
+    }
+#endif
+}
+
 int main(int argc, char* argv[])
 {
+    use_app_identity();
     try
     {
         if (argc > 1 && std::string_view{argv[1]} == "--version")
@@ -321,15 +337,11 @@ int main(int argc, char* argv[])
 
         if (argc > 1 && std::string_view{argv[1]} == "--ethernet-fallback-apply")
         {
-            if (argc != 4)
-                throw std::invalid_argument("Usage: savlink-node --ethernet-fallback-apply interface-index Primary|Secondary");
+            if (argc != 3)
+                throw std::invalid_argument("Usage: savlink-node --ethernet-fallback-apply interface-index");
             const auto index = parse_unsigned(argv[2], 4294967295U, "Interface index must be a valid positive integer");
             if (index == 0) throw std::invalid_argument("Interface index must be a valid positive integer");
-            const std::string_view role{argv[3]};
-            if (role != "Primary" && role != "Secondary")
-                throw std::invalid_argument("Fallback role must be Primary or Secondary");
-            return run_ethernet_fallback_helper(L"Apply", index,
-                role == "Primary" ? L"Primary" : L"Secondary");
+            return run_ethernet_fallback_helper(L"Apply", index);
         }
 
         if (argc > 1 && std::string_view{argv[1]} == "--ethernet-fallback-restore")

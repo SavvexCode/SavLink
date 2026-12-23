@@ -68,6 +68,7 @@ final class SavLinkShareServer {
                 status.update("Phone share server listening on port "+PORT);
                 while(running) {
                     SSLSocket client=(SSLSocket)server.accept();
+                    if(clients.size()>=8) { try { client.close(); } catch(Exception ignored) {} continue; }
                     clients.add(client);
                     new Thread(() -> serve(client), "SavLink-Share-Client").start();
                 }
@@ -95,7 +96,7 @@ final class SavLinkShareServer {
         SessionState session=new SessionState();
         try(SSLSocket s=socket) {
             // Keep the authenticated filesystem channel alive while the mounted drive is idle.
-            s.setSoTimeout(0);
+            s.setSoTimeout(20000);
             s.setTcpNoDelay(true);
             s.setKeepAlive(true);
             s.setEnabledProtocols(new String[]{"TLSv1.3"});
@@ -104,6 +105,7 @@ final class SavLinkShareServer {
             stage="SavLink identity authentication";
             status.update("TLS 1.3 established; verifying trusted Windows identity");
             authenticate(s);
+            s.setSoTimeout(0);
             stage="filesystem session";
             status.update("Authenticated Windows PC connected. Serving selected folder.");
             DataInputStream in=new DataInputStream(new BufferedInputStream(s.getInputStream()));
@@ -139,8 +141,8 @@ final class SavLinkShareServer {
     private void authenticate(SSLSocket socket) throws Exception {
         DataInputStream in=new DataInputStream(socket.getInputStream());
         DataOutputStream out=new DataOutputStream(socket.getOutputStream());
-        String clientId=readHello(in);
-        byte[] clientNonce=lastNonce;
+        byte[] clientNonce=new byte[32];
+        String clientId=readHello(in,clientNonce);
         byte[] serverNonce=new byte[32]; new SecureRandom().nextBytes(serverNonce);
         writeHello(out,identity.id(),serverNonce);
         if(clientId.equals(identity.id())) throw new IOException("Refusing self-connection");
@@ -158,12 +160,11 @@ final class SavLinkShareServer {
         writeBlob(out,identity.sign(transcript));
     }
 
-    private byte[] lastNonce;
-    private String readHello(DataInputStream in) throws IOException {
+    private String readHello(DataInputStream in,byte[] nonce) throws IOException {
         int len=in.readUnsignedShort();
         if(len<1||len>128) throw new IOException("Invalid peer device ID length");
         byte[] id=new byte[len]; in.readFully(id);
-        lastNonce=new byte[32]; in.readFully(lastNonce);
+        in.readFully(nonce);
         return new String(id,StandardCharsets.US_ASCII);
     }
     private void writeHello(DataOutputStream out,String id,byte[] nonce) throws IOException {
@@ -189,6 +190,7 @@ final class SavLinkShareServer {
 
     private synchronized byte[] dispatch(SessionState session,int op,byte[] p) throws Exception {
         Reader r=new Reader(p); Writer w=new Writer();
+        if(op==OP_WRITE||op==OP_MKDIR||op==OP_RENAME||op==OP_REMOVE||op==OP_FLUSH) requireWritable();
         switch(op) {
         case OP_LIST: {
             String path=new String(p,StandardCharsets.UTF_8);
@@ -211,6 +213,7 @@ final class SavLinkShareServer {
         case OP_OPEN: {
             String path=r.string(); int access=r.u8(), create=r.u8(); r.done();
             if(access<1||access>3||create>4) throw new IOException("Invalid OPEN mode");
+            if(access!=1) requireWritable();
             Uri doc;
             boolean exists=true;
             try { doc=resolve(path); } catch(FileNotFoundException e) { exists=false; doc=null; }
@@ -218,6 +221,7 @@ final class SavLinkShareServer {
             if(create==1 && exists) throw new IOException("File already exists: "+path);
             if(!exists) {
                 if(create!=1&&create!=2&&create!=3) throw new FileNotFoundException(path);
+                requireInsideFolder(path);
                 String name=leaf(path); Uri parent=resolve(parent(path));
                 doc=DocumentsContract.createDocument(resolver,parent,"application/octet-stream",name);
                 if(doc==null) throw new IOException("Provider refused to create file");
@@ -281,32 +285,82 @@ final class SavLinkShareServer {
             long h=r.u64(); r.done(); Uri doc=session.handleUris.remove(h); if(doc==null) throw new IOException("Invalid file handle"); ParcelFileDescriptor fd=session.handles.remove(h); if(fd!=null) fd.close(); return w.bytes();
         }
         case OP_MKDIR: {
-            String path=r.string(); r.done(); Uri parent=resolve(parent(path));
+            String path=r.string(); r.done(); requireInsideFolder(path); Uri parent=resolve(parent(path));
             Uri made=DocumentsContract.createDocument(resolver,parent,DocumentsContract.Document.MIME_TYPE_DIR,leaf(path));
             if(made==null) throw new IOException("Could not create directory"); return w.bytes();
         }
         case OP_RENAME: {
             String from=r.string(),to=r.string(); int replace=r.u8(); r.done();
             if(replace>1) throw new IOException("Invalid rename flag");
+            requireInsideFolder(from); requireInsideFolder(to);
             Uri source=resolve(from), sourceParent=resolve(parent(from)), targetParent=resolve(parent(to));
-            try {
-                Uri existing=resolve(to);
-                if(replace==1) { if(!DocumentsContract.deleteDocument(resolver,existing)) throw new IOException("Could not replace destination"); }
-                else throw new IOException("Destination already exists");
-            } catch(FileNotFoundException ignored) {}
-            Uri renamed;
-            if(sourceParent.equals(targetParent)) renamed=DocumentsContract.renameDocument(resolver,source,leaf(to));
-            else renamed=DocumentsContract.moveDocument(resolver,source,sourceParent,targetParent);
-            if(renamed==null) throw new IOException("Provider could not rename or move document");
-            if(!sourceParent.equals(targetParent)) {
-                renamed=DocumentsContract.renameDocument(resolver,renamed,leaf(to));
-                if(renamed==null) throw new IOException("Provider could not apply destination name");
+            Uri existing=null;
+            try { existing=resolve(to); } catch(FileNotFoundException ignored) {}
+            boolean same=existing!=null && existing.equals(source);
+            if(existing!=null && !same && replace==0) throw new IOException("Destination already exists");
+            if(same) {
+                if(from.equals(to)) return w.bytes();
+                source=DocumentsContract.renameDocument(resolver,source,".savlink-rename-"+System.nanoTime());
+                if(source==null) throw new IOException("Provider could not rename document");
             }
+            Uri backup=null;
+            if(existing!=null && !same) {
+                backup=DocumentsContract.renameDocument(resolver,existing,".savlink-backup-"+System.nanoTime()+"-"+leaf(to));
+                if(backup==null) throw new IOException("Could not replace destination");
+            }
+            Uri movedSource=null;
+            boolean movedAcrossParents=false;
+            try {
+                if(sourceParent.equals(targetParent)) {
+                    Uri renamed=DocumentsContract.renameDocument(resolver,source,leaf(to));
+                    if(renamed==null) throw new IOException("Provider could not rename document");
+                } else {
+                    movedSource=DocumentsContract.moveDocument(resolver,source,sourceParent,targetParent);
+                    if(movedSource==null) throw new IOException("Provider could not move document");
+                    movedAcrossParents=true;
+                    Uri renamed=DocumentsContract.renameDocument(resolver,movedSource,leaf(to));
+                    if(renamed==null) throw new IOException("Provider could not apply destination name");
+                    movedSource=renamed;
+                }
+            } catch(Exception e) {
+                if(movedAcrossParents && movedSource!=null) {
+                    try {
+                        Uri restored=DocumentsContract.moveDocument(resolver,movedSource,targetParent,sourceParent);
+                        if(restored==null) throw new IOException("Provider could not move the source back to its original folder");
+                        if(DocumentsContract.renameDocument(resolver,restored,leaf(from))==null)
+                            throw new IOException("Provider could not restore the original source name");
+                    } catch(Exception restore) {
+                        Log.e("SavLinkShare","Could not restore source after failed move/rename",restore);
+                        e.addSuppressed(restore);
+                    }
+                } else if(same) {
+                    try {
+                        if(DocumentsContract.renameDocument(resolver,source,leaf(from))==null)
+                            throw new IOException("Provider could not restore the original source name");
+                    } catch(Exception restore) {
+                        Log.e("SavLinkShare","Could not restore source after failed case-only rename",restore);
+                        e.addSuppressed(restore);
+                    }
+                }
+                if(backup!=null) {
+                    try {
+                        if(DocumentsContract.renameDocument(resolver,backup,leaf(to))==null)
+                            throw new IOException("Provider could not restore the replaced destination");
+                    } catch(Exception restore) {
+                        Log.e("SavLinkShare","Could not restore replaced destination after failed rename",restore);
+                        e.addSuppressed(restore);
+                    }
+                }
+                throw e;
+            }
+            if(backup!=null && !DocumentsContract.deleteDocument(resolver,backup))
+                Log.w("SavLinkShare","Rename succeeded but the temporary destination backup could not be deleted");
             return w.bytes();
         }
         case OP_REMOVE: {
             String path=r.string(); int recursive=r.u8(); r.done(); if(recursive>1) throw new IOException("Invalid remove flag");
             if(path.isEmpty()||path.equals(".")) throw new IOException("The shared root cannot be deleted");
+            requireInsideFolder(path);
             Uri doc=resolve(path); Meta m=metadata(doc);
             if(m.directory && recursive==1) deleteTree(doc);
             else if(m.directory && !listChildren(doc).isEmpty()) throw new IOException("Directory is not empty");
@@ -319,6 +373,17 @@ final class SavLinkShareServer {
         }
         default: throw new IOException("Unsupported SavLink operation "+op);
         }
+    }
+
+    private void requireWritable() throws IOException {
+        if(!context.getSharedPreferences("savlink",Context.MODE_PRIVATE).getBoolean("allow_write",false))
+            throw new IOException("This share is read-only; enable changes on the phone first");
+    }
+
+    // The top level only lists the shared folders: nothing there may be created, moved or removed.
+    private static void requireInsideFolder(String path) throws IOException {
+        if(parent(path.replace('\\','/').replaceAll("^/+|/+$","")).isEmpty())
+            throw new IOException("Access denied: change files inside a shared folder");
     }
 
     private ParcelFileDescriptor needHandle(SessionState session,long h) throws IOException {

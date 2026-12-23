@@ -45,6 +45,7 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $share "hello.txt"), "Hello from SavLink loopback integration test.", [System.Text.UTF8Encoding]::new($false))
     [System.IO.File]::WriteAllText($approval, "YES" + [char]13 + [char]10, [System.Text.Encoding]::ASCII)
     foreach ($device in @($a, $b)) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $device ".savlink") | Out-Null
         $init = Start-Process -FilePath (Join-Path $device "savlink-node.exe") -ArgumentList @("--crypto-self-test") -WorkingDirectory $device -PassThru -Wait -NoNewWindow
         if ($init.ExitCode -ne 0) { throw "Identity initialization failed in $device" }
     }
@@ -60,7 +61,9 @@ try {
     $sharePort = Get-FreeLoopbackPort
     $shareServer = Start-Process -FilePath (Join-Path $a "savlink-node.exe") -ArgumentList @("--share-listen", $share, "$sharePort") -WorkingDirectory $a -RedirectStandardOutput (Join-Path $root "share-server.out") -RedirectStandardError (Join-Path $root "share-server.err") -PassThru -WindowStyle Hidden
     Start-Sleep -Milliseconds 500
+    $stalled = [System.Net.Sockets.TcpClient]::new('127.0.0.1', [int]$sharePort)
     $sessionCheckClient = Start-Process -FilePath (Join-Path $b "savlink-node.exe") -ArgumentList @("--share-session-check", "127.0.0.1", "hello.txt", "$sharePort") -WorkingDirectory $b -RedirectStandardOutput (Join-Path $root "session-check.out") -RedirectStandardError (Join-Path $root "session-check.err") -PassThru -Wait -WindowStyle Hidden
+    $stalled.Dispose()
     if ($sessionCheckClient.ExitCode -ne 0) { throw "Persistent remote session check failed: $(Get-Content (Join-Path $root 'session-check.err') -Raw)" }
     $sessionCheckOutput = Get-Content (Join-Path $root "session-check.out") -Raw
     if ($sessionCheckOutput -notmatch "Persistent authenticated filesystem session: PASS") { throw "Persistent remote session check did not complete: $sessionCheckOutput" }

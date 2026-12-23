@@ -40,6 +40,7 @@ namespace savlink::secure
         void remove(const std::string& path, bool recursive = false);
         void lock(std::uint64_t handle, std::uint64_t offset, std::uint64_t length, bool exclusive);
         void unlock(std::uint64_t handle, std::uint64_t offset, std::uint64_t length);
+        [[nodiscard]] bool handle_is_current(std::uint64_t handle) const noexcept;
         [[nodiscard]] std::uint64_t session_generation() const noexcept;
 
     private:

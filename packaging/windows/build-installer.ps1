@@ -50,12 +50,12 @@ Copy-Item $logoSource (Join-Path $bin 'assets') -Recurse
 if ($LASTEXITCODE -ne 0) { throw 'Qt runtime deployment failed.' }
 
 $readme = @'
-SavLink for Windows 0.5.3
+SavLink for Windows 0.5.4
 =========================
 
 Install
 -------
-Run SavLink-Windows-Setup-0.5.3.exe. SavLink is installed per user; Windows requests administrator approval only for WinFsp system components and local-network firewall rules.
+Run SavLink-Windows-Setup-0.5.4.exe. SavLink is installed per user; Windows requests administrator approval only for WinFsp system components and local-network firewall rules.
 
 Prerequisites
 -------------
@@ -82,4 +82,4 @@ Use Windows Settings > Apps > Installed apps > SavLink. The uninstaller removes 
 Set-Content -Path (Join-Path $out 'README-INSTALL.txt') -Value $readme -Encoding UTF8
 & $iscc (Join-Path $PSScriptRoot 'SavLink.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
-Write-Host "Installer created: $(Join-Path $out 'SavLink-Windows-Setup-0.5.3.exe')"
+Write-Host "Installer created: $(Join-Path $out 'SavLink-Windows-Setup-0.5.4.exe')"

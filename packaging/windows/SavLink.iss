@@ -1,7 +1,7 @@
 [Setup]
 AppId={{8B1F2F64-0F31-4C63-9A2C-5C7D3B4B0A51}
 AppName=SavLink
-AppVersion=0.5.3
+AppVersion=0.5.4
 AppPublisher=SavLink
 AppMutex=SavLink.Desktop.Instance
 SetupMutex=SavLink.Setup
@@ -10,7 +10,7 @@ DefaultGroupName=SavLink
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\..\dist\windows
-OutputBaseFilename=SavLink-Windows-Setup-0.5.3
+OutputBaseFilename=SavLink-Windows-Setup-0.5.4
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

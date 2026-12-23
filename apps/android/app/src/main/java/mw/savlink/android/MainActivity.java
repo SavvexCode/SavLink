@@ -259,6 +259,12 @@ public final class MainActivity extends Activity {
         sbp.topMargin=dp(12);
         page.addView(shareButton,sbp);
         shareButton.setOnClickListener(v->{if(shareRequested)stopShareServer();else startShareServer();});
+        android.widget.Switch writeSwitch=new android.widget.Switch(this);
+        writeSwitch.setText("Allow paired devices to change files");
+        writeSwitch.setTextColor(TEXT);
+        writeSwitch.setChecked(getSharedPreferences("savlink",MODE_PRIVATE).getBoolean("allow_write",false));
+        writeSwitch.setOnCheckedChangeListener((v,on)->getSharedPreferences("savlink",MODE_PRIVATE).edit().putBoolean("allow_write",on).apply());
+        page.addView(writeSwitch);
         space(page,dp(17));
         page.addView(label("Folder permissions are managed by Android. Removing a folder here does not delete its contents.",11,MUTED,false));
     }

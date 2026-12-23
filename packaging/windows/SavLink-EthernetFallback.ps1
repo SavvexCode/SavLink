@@ -16,8 +16,9 @@ $StableRecoveryScript = Join-Path $HelperRoot 'SavLink-EthernetFallback.ps1'
 $TaskName = 'SavLink Ethernet Configuration Recovery'
 $RecoveryScript = $StableRecoveryScript
 $PrefixLength = 24
-$PrimaryAddress = '192.168.254.1'
-$SecondaryAddress = '192.168.254.2'
+$NetworkPrefix = '192.168.100.'
+$FirstHost = 1
+$LastHost = 254
 
 if (-not ('SavLink.IpHelper' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -82,7 +83,7 @@ function Write-DurableJournal([object]$Journal, [string]$Path) {
     $Journal | Export-Clixml -LiteralPath $temp -Depth 5
     $stream = [IO.File]::Open($temp, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     try { $stream.Flush($true) } finally { $stream.Dispose() }
-    if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temp, $Path, $null, $true) }
+    if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temp, $Path, [NullString]::Value, $true) }
     else { [IO.File]::Move($temp, $Path) }
 }
 
@@ -144,6 +145,9 @@ function Test-AddressConflict([string]$Address, [uint32]$Index) {
         ([uint64]$candidate[1] -shl 16) -bor ([uint64]$candidate[2] -shl 8) -bor [uint64]$candidate[3]
 
     foreach ($route in (Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+        # A connected route on the adapter being configured is expected, not a conflict.
+        # Only routes owned by other interfaces can make this candidate subnet unavailable.
+        if ([uint32]$route.InterfaceIndex -eq $Index) { continue }
         if ($route.State -eq 'Invalid') { continue }
         $parts = $route.DestinationPrefix.Split('/')
         if ($parts.Count -ne 2) { continue }
@@ -152,19 +156,25 @@ function Test-AddressConflict([string]$Address, [uint32]$Index) {
         $networkBytes = [Net.IPAddress]::Parse($parts[0]).GetAddressBytes()
         $networkNumber = ([uint64]$networkBytes[0] -shl 24) -bor
             ([uint64]$networkBytes[1] -shl 16) -bor ([uint64]$networkBytes[2] -shl 8) -bor [uint64]$networkBytes[3]
-        $mask = ([uint64]0xFFFFFFFF -shl (32 - $prefix)) -band [uint64]0xFFFFFFFF
+        $mask = ([uint64]::MaxValue -shr (64 - $prefix)) -shl (32 - $prefix)
         if (($candidateNumber -band $mask) -eq ($networkNumber -band $mask)) { return $true }
     }
 
-    $existing = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-        Where-Object { $_.InterfaceIndex -ne $Index -and $_.AddressState -eq 'Preferred' }
+    $allPreferred = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.AddressState -eq 'Preferred' }
+    # Do not select an address already assigned to the target adapter, but do not
+    # reject the whole subnet merely because that adapter already has an address.
+    if ($allPreferred | Where-Object { $_.InterfaceIndex -eq $Index -and $_.IPAddress -eq $Address }) {
+        return $true
+    }
+    $existing = $allPreferred | Where-Object { $_.InterfaceIndex -ne $Index }
     foreach ($item in $existing) {
         $bytes = ([Net.IPAddress]::Parse($item.IPAddress)).GetAddressBytes()
         $number = ([uint64]$bytes[0] -shl 24) -bor
             ([uint64]$bytes[1] -shl 16) -bor ([uint64]$bytes[2] -shl 8) -bor [uint64]$bytes[3]
         $prefix = [int]$item.PrefixLength
         if ($prefix -le 0 -or $prefix -gt 32) { continue }
-        $mask = ([uint64]0xFFFFFFFF -shl (32 - $prefix)) -band [uint64]0xFFFFFFFF
+        $mask = ([uint64]::MaxValue -shr (64 - $prefix)) -shl (32 - $prefix)
         if (($candidateNumber -band $mask) -eq ($number -band $mask)) { return $true }
     }
 
@@ -218,15 +228,36 @@ switch ($Action) {
     }
     'Apply' {
         Assert-Administrator
-        if (-not $InterfaceIndex -or -not $Role) { throw 'Apply requires -InterfaceIndex and -Role Primary|Secondary.' }
-        $adapter = Get-PhysicalEthernet -Index $InterfaceIndex
-        $journalPath = Get-JournalPath -Index $InterfaceIndex
-        if (Test-Path -LiteralPath $journalPath) {
-            throw 'An unrecovered SavLink Ethernet journal already exists for this adapter. Restore it before applying another fallback.'
+        if(-not $InterfaceIndex){
+            $found = @(Get-NetAdapter -Physical | Where-Object{
+                $_.Status -eq 'Up'-and $_.NdisPhysicalMedium -eq 14
+            })
+            if ($found.Count-ne 1){
+                throw "Expected one connected Ethernet adapter , foung $($found.Count)."
+            }
+            $InterfaceIndex = $found[0].ifIndex
         }
-        $address = if ($Role -eq 'Primary') { $PrimaryAddress } else { $SecondaryAddress }
-        if (Test-AddressConflict -Address $address -Index $InterfaceIndex) {
-            throw "Fallback address $address appears to conflict with an existing address, route, or responding host. No changes were made."
+
+        # Pick a random host in 192.168.100.1-254, then reject addresses
+        # already routed, assigned elsewhere, or responding to an ARP/ping probe.
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try {
+            $seed = New-Object byte[] 4
+            $rng.GetBytes($seed)
+            $hostCount = $LastHost - $FirstHost + 1
+            $start = $FirstHost + ([BitConverter]::ToUInt32($seed, 0) % $hostCount)
+        } finally { $rng.Dispose() }
+        $address = $null
+        for ($attempt = 0; $attempt -lt $hostCount; $attempt++) {
+            $hostPart = $FirstHost + (($start - $FirstHost + $attempt) % $hostCount)
+            $candidate = "$NetworkPrefix$hostPart"
+            if (-not (Test-AddressConflict -Address $candidate -Index $InterfaceIndex)) {
+                $address = $candidate
+                break
+            }
+        }
+        if (-not $address) {
+            throw 'No unused address was found in 192.168.100.1-254. No network settings were changed.'
         }
         Protect-JournalDirectory
         Install-BootRecovery
@@ -280,7 +311,7 @@ switch ($Action) {
             }
             $journal.State = 'Applied'
             Write-DurableJournal -Journal $journal -Path $journalPath
-            Write-Output "SavLink temporary fallback address $address/$PrefixLength added to physical adapter '$($adapter.Name)'. The existing DHCP mode, addresses, gateway, DNS and routes are preserved."
+            Write-Output "SavLink assigned $address/$PrefixLength to physical adapter '$($adapter.Name)'. The existing DHCP mode, addresses, gateway, DNS and routes are preserved. Set up the other PC the same way, then retry Pair another PC."
         } catch {
             if ($nteContext -ne 0) {
                 $deleteResult = [SavLink.IpHelper]::DeleteIPAddress($nteContext)

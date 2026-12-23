@@ -1,4 +1,5 @@
 #include "savlink/device_identity.hpp"
+#include "savlink/state_dir.hpp"
 
 #include <array>
 #include <filesystem>
@@ -347,7 +348,7 @@ namespace savlink::identity
     DeviceIdentity load_or_create_identity()
     {
         // Development identity remains project-local; packaged builds will use OS app-data.
-        const std::filesystem::path directory{".savlink"};
+        const std::filesystem::path directory = savlink::state_directory();
         std::filesystem::create_directories(directory);
 
         DeviceIdentity identity;

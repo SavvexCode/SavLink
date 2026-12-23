@@ -50,6 +50,7 @@ namespace
     void trace_callback(const char* name) noexcept
     {
         static std::mutex trace_mutex;
+        if (!GetEnvironmentVariableW(L"SAVLINK_DEBUG", nullptr, 0)) return;
         try
         {
             std::lock_guard<std::mutex> lock(trace_mutex);
@@ -248,6 +249,17 @@ namespace
         }
     }
 
+    // Reopens (never truncates) a file whose connection was replaced.
+    void refresh_handle(MountState* mount, OpenContext* context)
+    {
+        if (context->directory || mount->client.handle_is_current(context->remote_handle)) return;
+        context->remote_handle = mount->client.open({context->path,
+            context->writable ? savlink::fsproto::AccessMode::read_write
+                              : savlink::fsproto::AccessMode::read,
+            savlink::fsproto::CreateMode::open_existing});
+        context->session_generation = mount->client.session_generation();
+    }
+
     NTSTATUS open_remote(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options,
         UINT32 granted_access, PVOID* file_context, FSP_FSCTL_FILE_INFO* info)
     {
@@ -376,6 +388,7 @@ namespace
 
             auto& client = state(fs)->client;
             std::vector<std::uint8_t> bytes;
+            refresh_handle(state(fs), context);
             for (int attempt = 0; attempt < 2; ++attempt)
             {
                 if (!context->writable &&
@@ -467,6 +480,7 @@ namespace
             }
             std::vector<std::uint8_t> bytes(length);
             if (length) std::memcpy(bytes.data(), buffer, length);
+            refresh_handle(state(fs), context);
             *transferred = state(fs)->client.write(context->remote_handle, offset, bytes);
             const auto metadata = state(fs)->client.stat(context->path);
             context->size = metadata.size;
@@ -483,8 +497,11 @@ namespace
             if (file_context)
             {
                 auto* context = static_cast<OpenContext*>(file_context);
-                if (state(fs)->writable && !context->directory && context->remote_handle)
+                if (state(fs)->writable && !context->directory && context->writable)
+                {
+                    refresh_handle(state(fs), context);
                     state(fs)->client.flush(context->remote_handle);
+                }
                 if (info) fill_file_info(state(fs)->client.stat(context->path), info);
             }
             return STATUS_SUCCESS;
@@ -573,6 +590,7 @@ namespace
             else if (size > current)
             {
                 std::vector<std::uint8_t> tail{0};
+                refresh_handle(state(fs), context);
                 (void)state(fs)->client.write(context->remote_handle, size - 1, tail);
             }
             else if (size < current)
@@ -755,7 +773,7 @@ namespace
                 config->interface.get(), &config->file_system);
             if (!NT_SUCCESS(status)) return status;
             trace_callback("FspFileSystemCreate:success");
-            debug_log_handle = CreateFileW(
+            if (GetEnvironmentVariableW(L"SAVLINK_DEBUG", nullptr, 0)) debug_log_handle = CreateFileW(
                 L"winfsp-live-debug.log",
                 FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                 OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
