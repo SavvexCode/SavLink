@@ -164,6 +164,9 @@ private:
     QLabel* mountedCount{};
     QLabel* statusLabel{};
     QLineEdit* renameEdit{};
+    QPushButton* renameButton{};
+    QLabel* renameLabel{};
+    QLabel* driveLabel{};
     std::string renameEditDeviceId;
     bool renameDirty{};
     QComboBox* driveBox{};
@@ -420,7 +423,7 @@ private:
         layout->setSpacing(18);
         layout->addWidget(heading(QStringLiteral("Devices"), 30));
         auto* subtitle = new QLabel(QStringLiteral(
-            "Pair computers on the same local network and manage trusted connections."));
+            "Pair another Windows PC or connect an Android phone, then manage trusted devices."));
         subtitle->setObjectName(QStringLiteral("muted"));
         subtitle->setWordWrap(true);
         layout->addWidget(subtitle);
@@ -431,7 +434,7 @@ private:
         panelLayout->setSpacing(12);
         panelLayout->addWidget(heading(QStringLiteral("This PC's pairing addresses"), 20));
         auto* hint = new QLabel(QStringLiteral(
-            "These addresses show the active network links on this PC. Pairing uses automatic SavLink discovery; you do not need to copy or type an IP address."));
+            "PC pairing uses automatic discovery. To pair an Android phone, enter the phone IPv4 address shown under Secure pairing on Android. The addresses below identify this PC's active network links."));
         hint->setObjectName(QStringLiteral("muted"));
         hint->setWordWrap(true);
         panelLayout->addWidget(hint);
@@ -445,7 +448,7 @@ private:
         auto* actions = new QHBoxLayout;
         auto* refresh = actionButton(QStringLiteral("Refresh addresses"));
         auto* copy = actionButton(QStringLiteral("Copy first address"));
-        auto* listen = actionButton(QStringLiteral("Listen for pairing"), true);
+        auto* listen = actionButton(QStringLiteral("Listen for PC pairing"), true);
         auto* fallback = actionButton(QStringLiteral("Direct Ethernet fallback"));
         auto* restoreFallback = actionButton(QStringLiteral("Restore fallback"));
         actions->addWidget(refresh);
@@ -889,10 +892,13 @@ private:
         subtitle->setObjectName(QStringLiteral("muted"));
         titleBox->addWidget(subtitle);
         top->addLayout(titleBox); top->addStretch();
-        auto* pairDevice = actionButton(QStringLiteral("Pair another PC"), true);
-        connect(pairDevice, &QPushButton::clicked, this, [this] { startAndroidPairing(); });
-        top->addWidget(pairDevice, 0, Qt::AlignVCenter);
-        auto* listenPairing = actionButton(QStringLiteral("Listen for pairing"));
+        auto* pairPc = actionButton(QStringLiteral("Pair with a PC"), true);
+        connect(pairPc, &QPushButton::clicked, this, [this] { startPcPairing(); });
+        top->addWidget(pairPc, 0, Qt::AlignVCenter);
+        auto* pairPhone = actionButton(QStringLiteral("Pair with Android"));
+        connect(pairPhone, &QPushButton::clicked, this, [this] { startAndroidPairing(); });
+        top->addWidget(pairPhone, 0, Qt::AlignVCenter);
+        auto* listenPairing = actionButton(QStringLiteral("Listen for PC pairing"));
         connect(listenPairing, &QPushButton::clicked, this, [this] {
             refreshPairingAddresses();
             const QString addresses = localIpv4Addresses().join(QStringLiteral("\n"));
@@ -953,18 +959,18 @@ private:
         selectedFingerprint->setWordWrap(true);
         detail->addWidget(selectedFingerprint);
         detail->addSpacing(8);
-        auto* renameLabel = new QLabel(QStringLiteral("DEVICE NAME"));
+        renameLabel = new QLabel(QStringLiteral("DEVICE NAME"));
         renameLabel->setObjectName(QStringLiteral("eyebrow"));
         detail->addWidget(renameLabel);
         renameEdit = new QLineEdit;
         renameEdit->setPlaceholderText(QStringLiteral("e.g. Bedroom-PC"));
         connect(renameEdit, &QLineEdit::textEdited, this, [this] { renameDirty = true; });
         detail->addWidget(renameEdit);
-        auto* rename = actionButton(QStringLiteral("Save device name"));
-        detail->addWidget(rename);
-        connect(rename, &QPushButton::clicked, this, [this] { renameSelected(); });
+        renameButton = actionButton(QStringLiteral("Save device name"));
+        detail->addWidget(renameButton);
+        connect(renameButton, &QPushButton::clicked, this, [this] { renameSelected(); });
         detail->addSpacing(8);
-        auto* driveLabel = new QLabel(QStringLiteral("EXPLORER DRIVE"));
+        driveLabel = new QLabel(QStringLiteral("EXPLORER DRIVE"));
         driveLabel->setObjectName(QStringLiteral("eyebrow"));
         detail->addWidget(driveLabel);
         driveBox = new QComboBox;
@@ -1051,7 +1057,7 @@ private:
         setStatus(QStringLiteral("Listening for a trusted PC pairing request on port 45823."));
     }
 
-    void startAndroidPairing() {
+    void startPcPairing() {
         if (pairingProcess) {
             setStatus(QStringLiteral("A pairing attempt is already running."));
             return;
@@ -1084,8 +1090,7 @@ private:
         static const QRegularExpression peerPattern(
             QStringLiteral("Peer discovered: (.+?) \\(device ID: ([0-9a-f]{32})\\) at ([0-9.]+):([0-9]+)"));
         QStringList choices;
-        QStringList hosts;
-        QStringList ports;
+        QStringList deviceIds;
         auto matches = peerPattern.globalMatch(discoveryOutput);
         while (matches.hasNext()) {
             const auto match = matches.next();
@@ -1093,8 +1098,7 @@ private:
                 .arg(match.captured(1), match.captured(3), match.captured(4));
             if (!choices.contains(label)) {
                 choices << label;
-                hosts << match.captured(3);
-                ports << match.captured(4);
+                deviceIds << match.captured(2);
             }
         }
         if (choices.isEmpty()) {
@@ -1102,7 +1106,7 @@ private:
             prompt.setWindowTitle(QStringLiteral("No pairing listener found"));
             prompt.setText(QStringLiteral("No SavLink pairing listener was discovered."));
             prompt.setInformativeText(QStringLiteral(
-                "On the other PC, open SavLink and choose Listen for pairing. If a direct Ethernet cable has no usable IP configuration, you can configure a temporary fallback address on each physical Ethernet adapter. Use Primary on one PC and Secondary on the other, then retry pairing. The fallback is temporary and can be restored from this page."));
+                "On the other PC, open SavLink and choose Listen for PC pairing. If the direct Ethernet cable has no usable IP configuration, configure the temporary address on the physical Ethernet adapter on both PCs, then retry. Each PC selects its own unused address; the fallback can be restored from this page."));
             auto* configure = prompt.addButton(QStringLiteral("Configure direct Ethernet"), QMessageBox::AcceptRole);
             prompt.addButton(QMessageBox::Close);
             prompt.exec();
@@ -1115,15 +1119,14 @@ private:
             QStringLiteral("Choose the discovered PC you want to pair with:"), choices, 0, false, &accepted);
         if (!accepted || selected.isEmpty()) return;
         const int selectedIndex = choices.indexOf(selected);
-        const QString host = hosts.value(selectedIndex);
-        const QString port = ports.value(selectedIndex);
-        if (host.isEmpty() || port.isEmpty()) return;
+        const QString deviceId = deviceIds.value(selectedIndex);
+        if (deviceId.isEmpty()) return;
 
         pairingOutput.clear();
         pairingApprovalPrompted = false;
         pairingProcess = new QProcess(this);
         pairingProcess->setProgram(QString::fromStdWString(node.wstring()));
-        pairingProcess->setArguments({QStringLiteral("--pair-connect-lan"), host, port});
+        pairingProcess->setArguments({QStringLiteral("--pair-connect-auto"), deviceId});
         pairingProcess->setWorkingDirectory(QString::fromStdWString(projectDir.wstring()));
         pairingProcess->setProcessChannelMode(QProcess::MergedChannels);
         connect(pairingProcess, &QProcess::readyReadStandardOutput, this, [this] {
@@ -1134,7 +1137,7 @@ private:
                 const int promptAt = pairingOutput.indexOf(prompt);
                 const QString details = pairingOutput.left(promptAt).trimmed();
                 const auto choice = QMessageBox::question(this, QStringLiteral("Approve another PC"),
-                    details + QStringLiteral("\n\nOnly approve if this is your phone and the fingerprint is expected."),
+                    details + QStringLiteral("\n\nOnly approve if this is the PC you intend to pair."),
                     QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
                 pairingProcess->write(choice == QMessageBox::Yes ? "YES\n" : "NO\n");
                 setStatus(choice == QMessageBox::Yes
@@ -1174,7 +1177,86 @@ private:
             QMessageBox::critical(this, QStringLiteral("Pairing could not start"), error);
             return;
         }
-        setStatus(QStringLiteral("Connecting to Android pairing listener at %1:45823…").arg(host));
+        setStatus(QStringLiteral("Discovering and connecting to the selected PC pairing listener…"));
+    }
+
+    void startAndroidPairing() {
+        if (pairingProcess) {
+            setStatus(QStringLiteral("A pairing attempt is already running."));
+            return;
+        }
+        const auto node = appDir / L"savlink-node.exe";
+        if (!std::filesystem::exists(node)) {
+            QMessageBox::critical(this, QStringLiteral("SavLink node missing"),
+                QStringLiteral("savlink-node.exe must be beside SavLink Desktop."));
+            return;
+        }
+        bool accepted = false;
+        const QString address = QInputDialog::getText(this, QStringLiteral("Pair with Android"),
+            QStringLiteral("Enter the phone IPv4 address shown under Secure pairing (port 45823):"),
+            QLineEdit::Normal, QString(), &accepted).trimmed();
+        static const QRegularExpression ipv4(QStringLiteral("^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}$"));
+        if (!accepted || address.isEmpty()) return;
+        const auto octets = address.split(QLatin1Char('.'));
+        bool validIpv4 = ipv4.match(address).hasMatch() && octets.size() == 4;
+        for (const auto& octet : octets) {
+            bool ok = false;
+            const int value = octet.toInt(&ok);
+            validIpv4 = validIpv4 && ok && value >= 0 && value <= 255;
+        }
+        if (!validIpv4) {
+            QMessageBox::warning(this, QStringLiteral("Invalid address"),
+                QStringLiteral("Enter a valid IPv4 address such as 192.168.1.100."));
+            return;
+        }
+        const QString port = QStringLiteral("45823");
+        pairingOutput.clear();
+        pairingApprovalPrompted = false;
+        pairingProcess = new QProcess(this);
+        pairingProcess->setProgram(QString::fromStdWString(node.wstring()));
+        pairingProcess->setArguments({QStringLiteral("--pair-connect-lan"), address, port});
+        pairingProcess->setWorkingDirectory(QString::fromStdWString(projectDir.wstring()));
+        pairingProcess->setProcessChannelMode(QProcess::MergedChannels);
+        connect(pairingProcess, &QProcess::readyReadStandardOutput, this, [this] {
+            pairingOutput += QString::fromUtf8(pairingProcess->readAllStandardOutput());
+            const QString prompt = QStringLiteral("Approve and trust this device? Type YES:");
+            if (!pairingApprovalPrompted && pairingOutput.contains(prompt)) {
+                pairingApprovalPrompted = true;
+                const int promptAt = pairingOutput.indexOf(prompt);
+                const QString details = pairingOutput.left(promptAt).trimmed();
+                const auto choice = QMessageBox::question(this, QStringLiteral("Approve Android phone"),
+                    details + QStringLiteral("\n\nOnly approve if this is your phone and the fingerprint is expected."),
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+                pairingProcess->write(choice == QMessageBox::Yes ? "YES\n" : "NO\n");
+                setStatus(choice == QMessageBox::Yes ? QStringLiteral("Waiting for approval on the phone…")
+                                                     : QStringLiteral("Pairing rejected on this PC."));
+            }
+        });
+        connect(pairingProcess, &QProcess::finished, this,
+            [this](int exitCode, QProcess::ExitStatus exitStatus) {
+                const bool success = exitStatus == QProcess::NormalExit && exitCode == 0;
+                const QString output = pairingOutput.trimmed();
+                if (pairingProcess) { pairingProcess->deleteLater(); pairingProcess = nullptr; }
+                pairingApprovalPrompted = false;
+                if (success) {
+                    refreshPeers();
+                    setStatus(QStringLiteral("Android phone paired successfully."));
+                    QMessageBox::information(this, QStringLiteral("Pairing complete"),
+                        QStringLiteral("The Android phone is now trusted. Choose a shared folder to access its storage."));
+                } else {
+                    setStatus(QStringLiteral("Android pairing did not complete."));
+                    QMessageBox::warning(this, QStringLiteral("Android pairing failed"),
+                        output.isEmpty() ? QStringLiteral("The pairing connection ended before it completed.") : output);
+                }
+            });
+        pairingProcess->start();
+        if (!pairingProcess->waitForStarted(3000)) {
+            const QString error = pairingProcess->errorString();
+            pairingProcess->deleteLater(); pairingProcess = nullptr;
+            QMessageBox::critical(this, QStringLiteral("Pairing could not start"), error);
+            return;
+        }
+        setStatus(QStringLiteral("Connecting to Android pairing listener at %1:45823…").arg(address));
     }
 
     void recoverExistingMounts() {
@@ -1225,6 +1307,12 @@ private:
             selectedId->setText(QStringLiteral("No trusted devices yet. Pair a device to get started."));
             selectedFingerprint->clear();
             renameEdit->clear();
+            renameEdit->setPlaceholderText(QStringLiteral("Pair a device to rename it"));
+            renameEdit->setEnabled(false);
+            renameButton->setEnabled(false);
+            renameLabel->setEnabled(false);
+            driveBox->setEnabled(false);
+            driveLabel->setEnabled(false);
             renameEditDeviceId.clear();
             renameDirty = false;
             mountButton->setText(QStringLiteral("Mount in File Explorer"));
@@ -1241,6 +1329,12 @@ private:
         if (row < 0 || row >= static_cast<int>(peers.size())) return;
         const auto& peer = peers[static_cast<size_t>(row)];
         selectedName->setText(displayName(peer));
+        renameEdit->setEnabled(true);
+        renameEdit->setPlaceholderText(QStringLiteral("e.g. Bedroom-PC"));
+        renameButton->setEnabled(true);
+        renameLabel->setEnabled(true);
+        driveBox->setEnabled(true);
+        driveLabel->setEnabled(true);
         selectedId->setText(QStringLiteral("Device ID\n%1").arg(QString::fromStdString(peer.device_id)));
         selectedFingerprint->setText(QStringLiteral("SHA256 fingerprint\n%1").arg(QString::fromStdString(peer.fingerprint)));
         if (renameEditDeviceId != peer.device_id || !renameDirty) {
@@ -1446,7 +1540,12 @@ int main(int argc, char* argv[]) {
     }
     SetCurrentProcessExplicitAppUserModelID(L"SavLink.Desktop");
     QApplication app(argc, argv);
+#ifdef SAVLINK_ETHERNET_TEST_BUILD
+    // Keep experimental builds isolated from the user's installed SavLink settings and identity.
+    app.setApplicationName(QStringLiteral("SavLink-Ethernet-Test"));
+#else
     app.setApplicationName(QStringLiteral("SavLink"));
+#endif
     app.setOrganizationName(QStringLiteral("SavLink"));
     SavLinkWindow window;
     window.show();

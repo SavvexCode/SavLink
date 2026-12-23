@@ -500,15 +500,6 @@ public final class MainActivity extends Activity {
         }
         View line=new View(this);line.setBackgroundColor(BORDER);
         parent.addView(line,new LinearLayout.LayoutParams(-1,dp(1)));
-        if(!trusted) {
-            TextView action=label("Pair this device  →",11,BLUE,true);
-            action.setPadding(dp(25),dp(8),0,dp(8));
-            parent.addView(action);
-            action.setOnClickListener(v->{
-                if(pairView!=null)pairView.setText("Waiting for "+name+" to initiate secure pairing. Approve the fingerprint when it appears.");
-                startPairing();
-            });
-        }
     }
 
     private void browseRemote(PeerInfo peer) {

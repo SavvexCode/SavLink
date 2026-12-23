@@ -1,6 +1,6 @@
 ﻿$ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$build = Join-Path $repo 'build-ethernet-test-gcc1310'
+$build = Join-Path $repo 'build-ethernet-qt1310'
 $recovery = Join-Path $repo 'dist\windows\ethernet-test'
 $payload = Join-Path $recovery 'payload'
 $bin = Join-Path $payload 'bin'
@@ -74,7 +74,7 @@ The installer checks for WinFsp and installs the verified official WinFsp MSI wh
 
 Network
 -------
-For a direct Ethernet cable without a router, use Devices > Pair another PC / Listen for pairing > Configure direct Ethernet. On each PC, select the physical Ethernet adapter and approve the temporary address. SavLink chooses a random unused 192.168.100.1-254 address per PC. The existing adapter configuration is preserved; restore the temporary address from the Devices page when finished.
+For a direct Ethernet cable without a router, use Devices > Pair with a PC / Listen for PC pairing. If needed, configure the physical Ethernet adapter on each PC. SavLink independently chooses a random unused 192.168.100.1-254 address per PC. The existing adapter configuration is preserved; restore the temporary address from the Devices page when finished.
 
 Security and privacy
 --------------------
