@@ -504,27 +504,36 @@ namespace
 
                 try
                 {
-                    const auto block = state(fs)->block_cache.get(
-                        context->path, offset,
-                        [&](const std::string&, std::uint64_t block_offset, std::size_t block_length) {
-                            const auto available_block = context->size > block_offset
-                                ? context->size - block_offset : 0;
-                            const auto fetch_length = static_cast<std::uint32_t>(
-                                std::min<std::uint64_t>(block_length, available_block));
-                            if (fetch_length == 0) return std::make_shared<std::vector<std::uint8_t>>();
-                            return std::make_shared<std::vector<std::uint8_t>>(
-                                client.read(context->remote_handle, block_offset, fetch_length));
-                        });
-                    const auto block_offset = (offset / state(fs)->block_cache.block_size()) *
-                        state(fs)->block_cache.block_size();
-                    const auto buffer_offset = static_cast<std::size_t>(offset - block_offset);
-                    if (!block || buffer_offset >= block->size()) return STATUS_END_OF_FILE;
-                    const auto copy_length = std::min<std::size_t>(
-                        bounded_length, block->size() - buffer_offset);
-                    bytes.assign(block->begin() + static_cast<std::ptrdiff_t>(buffer_offset),
-                                 block->begin() + static_cast<std::ptrdiff_t>(buffer_offset + copy_length));
-                    context->next_read_offset = offset + copy_length;
-                    const auto next_offset = block_offset + state(fs)->block_cache.block_size();
+                    bytes.clear();
+                    bytes.reserve(bounded_length);
+                    const auto cache_block_size = state(fs)->block_cache.block_size();
+                    std::uint64_t current_offset = offset;
+                    std::uint32_t remaining = bounded_length;
+                    while (remaining != 0) {
+                        const auto block_offset = (current_offset / cache_block_size) * cache_block_size;
+                        const auto block = state(fs)->block_cache.get(
+                            context->path, block_offset,
+                            [&](const std::string&, std::uint64_t fetch_offset, std::size_t block_length) {
+                                const auto available_block = context->size > fetch_offset
+                                    ? context->size - fetch_offset : 0;
+                                const auto fetch_length = static_cast<std::uint32_t>(
+                                    std::min<std::uint64_t>(block_length, available_block));
+                                if (fetch_length == 0) return std::make_shared<std::vector<std::uint8_t>>();
+                                return std::make_shared<std::vector<std::uint8_t>>(
+                                    client.read(context->remote_handle, fetch_offset, fetch_length));
+                            });
+                        const auto buffer_offset = static_cast<std::size_t>(current_offset - block_offset);
+                        if (!block || buffer_offset >= block->size()) return STATUS_END_OF_FILE;
+                        const auto copy_length = std::min<std::size_t>(
+                            remaining, block->size() - buffer_offset);
+                        bytes.insert(bytes.end(),
+                            block->begin() + static_cast<std::ptrdiff_t>(buffer_offset),
+                            block->begin() + static_cast<std::ptrdiff_t>(buffer_offset + copy_length));
+                        current_offset += copy_length;
+                        remaining -= static_cast<std::uint32_t>(copy_length);
+                    }
+                    context->next_read_offset = offset + bytes.size();
+                    const auto next_offset = ((offset / cache_block_size) + 1) * cache_block_size;
                     if (next_offset < context->size) {
                         auto* mount = state(fs);
                         const auto path = context->path;
