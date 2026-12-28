@@ -551,6 +551,13 @@ private:
             preferences.setValue(QStringLiteral("network/autoListenForPairing"), enabled);
         });
         content->addWidget(autoListen);
+        auto* gamingMode = new QCheckBox(QStringLiteral("Use Gaming mode for new mounts (512 MiB cache, 1 MiB blocks)"));
+        gamingMode->setChecked(settings.value(QStringLiteral("mount/gamingMode"), false).toBool());
+        connect(gamingMode, &QCheckBox::toggled, this, [](bool enabled) {
+            QSettings preferences;
+            preferences.setValue(QStringLiteral("mount/gamingMode"), enabled);
+        });
+        content->addWidget(gamingMode);
         addSection(QStringLiteral("DEVICE IDENTITY"),
             QStringLiteral("Your device identity and trusted-device list are stored in your Windows user profile. They are preserved across application updates."));
         addSection(QStringLiteral("NETWORK SECURITY"),
@@ -1489,6 +1496,9 @@ private:
         std::wstring command = L"\"" + node.wstring() + L"\" --auto-mount " +
             widen(peer.device_id) + L" auto " + finalDrive.toStdWString() +
             L" \"" + eventName + L"\"";
+        QSettings mountSettings;
+        const bool gamingMode = mountSettings.value(QStringLiteral("mount/gamingMode"), false).toBool();
+        qputenv("SAVLINK_GAMING_MODE", gamingMode ? QByteArrayLiteral("1") : QByteArrayLiteral("0"));
         std::vector<wchar_t> writable(command.begin(), command.end());
         writable.push_back(L'\0');
         STARTUPINFOW startup{};

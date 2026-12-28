@@ -1,6 +1,7 @@
 #include "savlink/winfsp_remote.hpp"
 
 #include "savlink/secure_transport.hpp"
+#include "savlink/block_cache.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -67,7 +68,12 @@ namespace
     struct MountState
     {
         explicit MountState(const char* host, std::uint16_t port, bool writable_mount)
-            : metadata_client(host, port), io_client(host, port), writable(writable_mount) {}
+            : metadata_client(host, port), io_client(host, port), writable(writable_mount) {
+            char mode[16]{};
+            const auto length = GetEnvironmentVariableA("SAVLINK_GAMING_MODE", mode, sizeof(mode));
+            if (length > 0 && std::string(mode, length) == "1")
+                block_cache.set_mode(savlink::cache::BoundedBlockCache::Mode::gaming);
+        }
 
         savlink::secure::RemoteFilesystemClient metadata_client;
         savlink::secure::RemoteFilesystemClient io_client;
@@ -76,6 +82,7 @@ namespace
         std::atomic<std::uint64_t> generation{1};
         std::unordered_map<std::string, std::pair<std::chrono::steady_clock::time_point, std::optional<savlink::fsproto::Metadata>>> metadata_cache;
         std::unordered_map<std::string, std::pair<std::chrono::steady_clock::time_point, std::vector<savlink::fsproto::DirectoryEntry>>> listing_cache;
+        savlink::cache::BoundedBlockCache block_cache;
 
         static std::string key(const std::string& path)
         {
@@ -497,25 +504,46 @@ namespace
 
                 try
                 {
-                    const auto current_generation = state(fs)->generation.load();
-                    if (context->read_ahead_generation != current_generation ||
-                        offset < context->read_ahead_offset ||
-                        offset + bounded_length > context->read_ahead_offset + context->read_ahead.size())
-                    {
-                        const bool sequential = offset != 0 && offset == context->next_read_offset;
-                        const auto fetch_length = sequential
-                            ? static_cast<std::uint32_t>(std::min<std::uint64_t>(savlink::fsproto::max_io_chunk, available))
-                            : bounded_length;
-                        context->read_ahead_generation = current_generation;
-                        context->read_ahead = client.read(context->remote_handle, offset, fetch_length);
-                        context->read_ahead_offset = offset;
-                    }
-                    const auto buffer_offset = static_cast<std::size_t>(offset - context->read_ahead_offset);
-                    const auto available_ahead = context->read_ahead.size() - buffer_offset;
-                    const auto copy_length = std::min<std::size_t>(bounded_length, available_ahead);
-                    bytes.assign(context->read_ahead.begin() + static_cast<std::ptrdiff_t>(buffer_offset),
-                                 context->read_ahead.begin() + static_cast<std::ptrdiff_t>(buffer_offset + copy_length));
+                    const auto block = state(fs)->block_cache.get(
+                        context->path, offset,
+                        [&](const std::string&, std::uint64_t block_offset, std::size_t block_length) {
+                            const auto available_block = context->size > block_offset
+                                ? context->size - block_offset : 0;
+                            const auto fetch_length = static_cast<std::uint32_t>(
+                                std::min<std::uint64_t>(block_length, available_block));
+                            if (fetch_length == 0) return std::make_shared<std::vector<std::uint8_t>>();
+                            return std::make_shared<std::vector<std::uint8_t>>(
+                                client.read(context->remote_handle, block_offset, fetch_length));
+                        });
+                    const auto block_offset = (offset / state(fs)->block_cache.block_size()) *
+                        state(fs)->block_cache.block_size();
+                    const auto buffer_offset = static_cast<std::size_t>(offset - block_offset);
+                    if (!block || buffer_offset >= block->size()) return STATUS_END_OF_FILE;
+                    const auto copy_length = std::min<std::size_t>(
+                        bounded_length, block->size() - buffer_offset);
+                    bytes.assign(block->begin() + static_cast<std::ptrdiff_t>(buffer_offset),
+                                 block->begin() + static_cast<std::ptrdiff_t>(buffer_offset + copy_length));
                     context->next_read_offset = offset + copy_length;
+                    const auto next_offset = block_offset + state(fs)->block_cache.block_size();
+                    if (next_offset < context->size) {
+                        auto* mount = state(fs);
+                        const auto path = context->path;
+                        state(fs)->block_cache.prefetch(path, next_offset,
+                            [mount, path](const std::string&, std::uint64_t prefetch_offset, std::size_t prefetch_length) {
+                                const auto handle = mount->io_client.open({path,
+                                    savlink::fsproto::AccessMode::read,
+                                    savlink::fsproto::CreateMode::open_existing});
+                                try {
+                                    auto bytes = mount->io_client.read(handle, prefetch_offset,
+                                        static_cast<std::uint32_t>(prefetch_length));
+                                    mount->io_client.close(handle);
+                                    return std::make_shared<std::vector<std::uint8_t>>(std::move(bytes));
+                                } catch (...) {
+                                    try { mount->io_client.close(handle); } catch (...) {}
+                                    throw;
+                                }
+                            });
+                    }
                     break;
                 }
                 catch (const std::exception& read_error)

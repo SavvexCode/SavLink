@@ -7,6 +7,7 @@ $rules = @(
 )
 if ($RemoveFirewall) {
     foreach ($rule in $rules) { Get-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue }
+    Get-NetFirewallRule -DisplayName 'SavLink Node Discovery and Sharing' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
     exit 0
 }
 $expected = '36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19'
@@ -25,5 +26,10 @@ if (!(Test-Path $winFspDll) -or !(Test-Path $winFspTool)) { throw 'WinFsp instal
 foreach ($rule in $rules) {
     $existing = Get-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue
     if (!$existing) { New-NetFirewallRule -DisplayName $rule.Name -Direction Inbound -Action Allow -Protocol $rule.Protocol -LocalPort $rule.Port -RemoteAddress LocalSubnet -Profile Any | Out-Null }
+}
+$nodePath = Join-Path $PSScriptRoot 'bin\savlink-node.exe'
+$programRule = Get-NetFirewallRule -DisplayName 'SavLink Node Discovery and Sharing' -ErrorAction SilentlyContinue
+if (!$programRule -and (Test-Path -LiteralPath $nodePath)) {
+    New-NetFirewallRule -DisplayName 'SavLink Node Discovery and Sharing' -Direction Inbound -Action Allow -Program $nodePath -Protocol Any -RemoteAddress Any -Profile Any | Out-Null
 }
 Write-Output 'WinFsp and SavLink local-network firewall rules are ready.'
