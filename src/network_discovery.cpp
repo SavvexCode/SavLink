@@ -506,6 +506,9 @@ namespace savlink::network
 
             const auto tcp_port = static_cast<std::uint16_t>(std::stoul(peer_port));
             if (sender.ss_family == AF_INET6) {
+                // Pairing currently uses the IPv4 listener. Keep IPv6 discovery enabled
+                // for future transport use, but wait for the matching IPv4 beacon here.
+                continue;
                 const auto* sender6 = reinterpret_cast<const sockaddr_in6*>(&sender);
                 std::array<char, INET6_ADDRSTRLEN> address6{};
                 if (inet_ntop(AF_INET6, &sender6->sin6_addr, address6.data(),
