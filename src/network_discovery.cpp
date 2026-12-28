@@ -100,6 +100,8 @@ namespace
         std::string name;
         std::string address_text;
         in_addr address{};
+        std::string ipv6_link_local;
+        std::uint32_t ipv6_interface_index{};
     };
 
     std::vector<DiscoveryInterface> active_discovery_interfaces()
@@ -114,6 +116,8 @@ namespace
             DiscoveryInterface candidate;
             candidate.name = interface.name;
             candidate.address_text = interface.ipv4_address;
+            candidate.ipv6_link_local = interface.ipv6_link_local;
+            candidate.ipv6_interface_index = interface.ipv6_interface_index;
 
             if (inet_pton(AF_INET, candidate.address_text.c_str(), &candidate.address) == 1)
                 result.push_back(std::move(candidate));
@@ -367,6 +371,7 @@ namespace savlink::network
             reinterpret_cast<const char*>(&ttl), sizeof(ttl)) != 0)
             throw std::runtime_error("Could not set multicast TTL");
 
+        SocketHandle ipv6_socket{::socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)};
         const auto identity = savlink::identity::load_or_create_identity();
         const std::string announcement = "SAVLINK/1|" + identity.device_id + "|" +
             local_host_name() + "|" + std::to_string(tcp_port);
@@ -400,6 +405,21 @@ namespace savlink::network
                         static_cast<int>(announcement.size()), 0,
                         reinterpret_cast<const sockaddr*>(&group), sizeof(group));
                 }
+                for (const auto& [address, interface] : active) {
+                    (void)address;
+                    if (interface.ipv6_link_local.empty() || interface.ipv6_interface_index == 0) continue;
+                    sockaddr_in6 destination{};
+                    destination.sin6_family = AF_INET6;
+                    destination.sin6_port = htons(discovery_port);
+                    destination.sin6_scope_id = interface.ipv6_interface_index;
+                    if (inet_pton(AF_INET6, "ff02::1", &destination.sin6_addr) != 1) continue;
+                    DWORD index = interface.ipv6_interface_index;
+                    (void)setsockopt(ipv6_socket.get(), IPPROTO_IPV6, IPV6_MULTICAST_IF,
+                        reinterpret_cast<const char*>(&index), sizeof(index));
+                    (void)sendto(ipv6_socket.get(), announcement.data(),
+                        static_cast<int>(announcement.size()), 0,
+                        reinterpret_cast<const sockaddr*>(&destination), sizeof(destination));
+                }
                 next_announcement = now + announce_interval;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds{100});
@@ -424,6 +444,21 @@ namespace savlink::network
         if (inet_pton(AF_INET, multicast_address, &group.sin_addr) != 1)
             throw std::runtime_error("Invalid SavLink multicast address");
         configure_socket(socket.get());
+        SocketHandle ipv6_socket{::socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)};
+        sockaddr_in6 ipv6_bind{};
+        ipv6_bind.sin6_family = AF_INET6;
+        ipv6_bind.sin6_port = htons(discovery_port);
+        ipv6_bind.sin6_addr = in6addr_any;
+        (void)bind(ipv6_socket.get(), reinterpret_cast<const sockaddr*>(&ipv6_bind), sizeof(ipv6_bind));
+        const auto ipv6_interfaces = active_discovery_interfaces();
+        for (const auto& item : ipv6_interfaces) {
+            if (item.ipv6_interface_index == 0) continue;
+            ipv6_mreq membership{};
+            inet_pton(AF_INET6, "ff02::1", &membership.ipv6mr_multiaddr);
+            membership.ipv6mr_interface = item.ipv6_interface_index;
+            (void)setsockopt(ipv6_socket.get(), IPPROTO_IPV6, IPV6_JOIN_GROUP,
+                reinterpret_cast<const char*>(&membership), sizeof(membership));
+        }
 
         const auto identity = savlink::identity::load_or_create_identity();
         std::cout << "Waiting for trusted SavLink device " << target_device_id
@@ -441,24 +476,27 @@ namespace savlink::network
             fd_set read_set;
             FD_ZERO(&read_set);
             FD_SET(socket.get(), &read_set);
+            FD_SET(ipv6_socket.get(), &read_set);
             timeval timeout{};
             timeout.tv_sec = 0;
             timeout.tv_usec = 250000;
 #ifdef _WIN32
             const int ready = select(0, &read_set, nullptr, nullptr, &timeout);
 #else
-            const int ready = select(socket.get() + 1, &read_set, nullptr, nullptr, &timeout);
+            const int ready = select(std::max(socket.get(), ipv6_socket.get()) + 1, &read_set, nullptr, nullptr, &timeout);
 #endif
-            if (ready <= 0 || !FD_ISSET(socket.get(), &read_set)) continue;
+            if (ready <= 0) continue;
 
             std::array<char, max_packet_size> buffer{};
-            sockaddr_in sender{};
+            sockaddr_storage sender{};
 #ifdef _WIN32
             int sender_length = sizeof(sender);
 #else
             socklen_t sender_length = sizeof(sender);
 #endif
-            const int received = recvfrom(socket.get(), buffer.data(), static_cast<int>(buffer.size()), 0,
+            const Socket receive_socket = FD_ISSET(ipv6_socket.get(), &read_set)
+                ? ipv6_socket.get() : socket.get();
+            const int received = recvfrom(receive_socket, buffer.data(), static_cast<int>(buffer.size()), 0,
                 reinterpret_cast<sockaddr*>(&sender), &sender_length);
             if (received <= 0) continue;
             std::string peer_id, peer_name, peer_port;
@@ -466,14 +504,27 @@ namespace savlink::network
                                        identity.device_id, peer_id, peer_name, peer_port) ||
                 peer_id != target_device_id) continue;
 
-            std::array<char, INET_ADDRSTRLEN> address{};
-            if (inet_ntop(AF_INET, &sender.sin_addr, address.data(),
-                          static_cast<socklen_t>(address.size())) == nullptr) continue;
             const auto tcp_port = static_cast<std::uint16_t>(std::stoul(peer_port));
+            if (sender.ss_family == AF_INET6) {
+                const auto* sender6 = reinterpret_cast<const sockaddr_in6*>(&sender);
+                std::array<char, INET6_ADDRSTRLEN> address6{};
+                if (inet_ntop(AF_INET6, &sender6->sin6_addr, address6.data(),
+                              static_cast<socklen_t>(address6.size())) == nullptr) continue;
+                std::cout << "Trusted device discovered: " << peer_name
+                          << " (device ID: " << peer_id << ") at ["
+                          << address6.data() << "]:" << tcp_port << " scope "
+                          << sender6->sin6_scope_id << "\n";
+                return {peer_id, peer_name, {}, address6.data(),
+                        sender6->sin6_scope_id, tcp_port};
+            }
+            const auto* sender4 = reinterpret_cast<const sockaddr_in*>(&sender);
+            std::array<char, INET_ADDRSTRLEN> address4{};
+            if (inet_ntop(AF_INET, &sender4->sin_addr, address4.data(),
+                          static_cast<socklen_t>(address4.size())) == nullptr) continue;
             std::cout << "Trusted device discovered: " << peer_name
                       << " (device ID: " << peer_id << ") at "
-                      << address.data() << ':' << tcp_port << "\n";
-            return {peer_id, peer_name, address.data(), tcp_port};
+                      << address4.data() << ':' << tcp_port << "\n";
+            return {peer_id, peer_name, address4.data(), {}, 0, tcp_port};
         }
     }
 }

@@ -11,6 +11,8 @@ namespace savlink::network
         std::string device_id;
         std::string name;
         std::string ipv4_address;
+        std::string ipv6_address;
+        std::uint32_t ipv6_scope_id{};
         std::uint16_t tcp_port{};
     };
 

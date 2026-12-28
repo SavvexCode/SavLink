@@ -31,6 +31,10 @@ namespace savlink::network
         std::string gateway_address;
         bool dhcp_enabled{};
         bool is_physical{};
+
+        // Optional IPv6 link-local endpoint for scoped direct-adapter discovery.
+        std::string ipv6_link_local;
+        std::uint32_t ipv6_interface_index{};
     };
 
     // Returns one entry per IPv4 address assigned to a network interface.

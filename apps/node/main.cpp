@@ -392,10 +392,13 @@ int main(int argc, char* argv[])
             const std::wstring mount_point(drive.begin(), drive.end());
             const auto discovered = savlink::network::wait_for_peer(target_id);
             const auto share_port = requested_share_port == 0 ? discovered.tcp_port : requested_share_port;
-            std::cout << "Connecting to " << peer->name << " at " << discovered.ipv4_address
+            const std::string host = !discovered.ipv4_address.empty()
+                ? discovered.ipv4_address
+                : discovered.ipv6_address + "%" + std::to_string(discovered.ipv6_scope_id);
+            std::cout << "Connecting to " << peer->name << " at " << host
                       << ":" << share_port << " and mounting " << drive << "\n";
             const std::wstring stop_event = argc == 6 ? std::wstring(argv[5], argv[5] + std::strlen(argv[5])) : std::wstring{};
-            savlink::winfsp::run_remote_mount(discovered.ipv4_address.c_str(), share_port, mount_point, false, stop_event);
+            savlink::winfsp::run_remote_mount(host.c_str(), share_port, mount_point, false, stop_event);
             return 0;
         }
 #endif

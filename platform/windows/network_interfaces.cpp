@@ -122,6 +122,43 @@ namespace savlink::network
             }
         }
 
+        // Add one scoped link-local IPv6 address to each already discovered adapter.
+        ULONG ipv6_size = 15'000;
+        std::vector<unsigned char> ipv6_buffer(ipv6_size);
+        ULONG ipv6_result = GetAdaptersAddresses(
+            AF_INET6, flags, nullptr,
+            reinterpret_cast<IP_ADAPTER_ADDRESSES*>(ipv6_buffer.data()), &ipv6_size);
+        if (ipv6_result == ERROR_BUFFER_OVERFLOW) {
+            ipv6_buffer.resize(ipv6_size);
+            ipv6_result = GetAdaptersAddresses(
+                AF_INET6, flags, nullptr,
+                reinterpret_cast<IP_ADAPTER_ADDRESSES*>(ipv6_buffer.data()), &ipv6_size);
+        }
+        if (ipv6_result == NO_ERROR) {
+            for (auto* ipv6_adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(ipv6_buffer.data());
+                 ipv6_adapter != nullptr; ipv6_adapter = ipv6_adapter->Next) {
+                const std::string adapter_id = ipv6_adapter->AdapterName != nullptr
+                    ? ipv6_adapter->AdapterName : "";
+                for (auto* unicast = ipv6_adapter->FirstUnicastAddress;
+                     unicast != nullptr; unicast = unicast->Next) {
+                    if (!unicast->Address.lpSockaddr ||
+                        unicast->Address.lpSockaddr->sa_family != AF_INET6) continue;
+                    const auto* address6 = reinterpret_cast<const sockaddr_in6*>(unicast->Address.lpSockaddr);
+                    if (!IN6_IS_ADDR_LINKLOCAL(&address6->sin6_addr)) continue;
+                    char text[INET6_ADDRSTRLEN]{};
+                    if (!inet_ntop(AF_INET6, &address6->sin6_addr, text, sizeof(text))) continue;
+                    for (auto& item : interfaces) {
+                        if (item.adapter_id == adapter_id && item.is_up && !item.is_loopback) {
+                            item.ipv6_link_local = text;
+                            item.ipv6_interface_index = ipv6_adapter->Ipv6IfIndex;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
         return interfaces;
     }
 }
