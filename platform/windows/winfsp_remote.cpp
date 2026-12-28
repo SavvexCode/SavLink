@@ -481,10 +481,11 @@ namespace
             // WinFsp commonly asks for a full cache-sized block (for example 4096 bytes)
             // even when fewer bytes remain in the remote file. READ must stop at EOF.
             const auto available = context->size - offset;
+            // WinFsp may request many MiB in one callback. The protocol limit applies
+            // to each remote slice, not to the complete Windows read. The cache loop
+            // below fills the caller's buffer across as many slices as necessary.
             const auto bounded_length = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(
-                    std::min<std::uint64_t>(length, savlink::fsproto::max_io_chunk),
-                    available));
+                std::min<std::uint64_t>(length, available));
             if (bounded_length == 0) return STATUS_END_OF_FILE;
 
             auto& client = state(fs)->io_client;
