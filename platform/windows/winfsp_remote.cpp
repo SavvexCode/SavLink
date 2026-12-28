@@ -29,6 +29,7 @@ static_assert(offsetof(FSP_FILE_SYSTEM, Interface) == 728,
               "WinFsp callback interface offset does not match the x64 SDK layout");
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <iterator>
 #include <cstddef>
@@ -38,7 +39,10 @@ static_assert(offsetof(FSP_FILE_SYSTEM, Interface) == 728,
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <unordered_map>
+#include <chrono>
 #include <string>
 #include <thread>
 #include <vector>
@@ -63,13 +67,99 @@ namespace
     struct MountState
     {
         explicit MountState(const char* host, std::uint16_t port, bool writable_mount)
-            : client(host, port), writable(writable_mount) {}
-        savlink::secure::RemoteFilesystemClient client;
+            : metadata_client(host, port), io_client(host, port), writable(writable_mount) {}
+
+        savlink::secure::RemoteFilesystemClient metadata_client;
+        savlink::secure::RemoteFilesystemClient io_client;
         bool writable{};
+        std::mutex cache_mutex;
+        std::atomic<std::uint64_t> generation{1};
+        std::unordered_map<std::string, std::pair<std::chrono::steady_clock::time_point, std::optional<savlink::fsproto::Metadata>>> metadata_cache;
+        std::unordered_map<std::string, std::pair<std::chrono::steady_clock::time_point, std::vector<savlink::fsproto::DirectoryEntry>>> listing_cache;
+
+        static std::string key(const std::string& path)
+        {
+            std::string result=path;
+            std::transform(result.begin(),result.end(),result.begin(),
+                [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+            return result;
+        }
+
+        // For use after a change, or when a stale size could damage data.
+        savlink::fsproto::Metadata stat_fresh(const std::string& path)
+        {
+            invalidate(path);
+            return stat_cached(path);
+        }
+
+        savlink::fsproto::Metadata stat_cached(const std::string& path)
+        {
+            const auto k=key(path);
+            const auto now=std::chrono::steady_clock::now();
+            {
+                std::lock_guard lock(cache_mutex);
+                auto it=metadata_cache.find(k);
+                if(it!=metadata_cache.end() && now-it->second.first<std::chrono::seconds(3)) {
+                    if(it->second.second) return *it->second.second;
+                    throw std::runtime_error("Remote path not found");
+                }
+            }
+            const auto seen=generation.load();
+            try {
+                auto value=metadata_client.stat(path);
+                std::lock_guard lock(cache_mutex);
+                if(seen!=generation.load()) return value;
+                metadata_cache[k]={now,value};
+                if(metadata_cache.size()>512) metadata_cache.erase(metadata_cache.begin());
+                return value;
+            } catch(const std::exception& error) {
+                // Remember only a real "not found", never a network failure.
+                std::string message=key(error.what());
+                if(message.find("not found")!=std::string::npos || message.find("does not exist")!=std::string::npos ||
+                   message.find("no such")!=std::string::npos) {
+                    std::lock_guard lock(cache_mutex);
+                    if(seen==generation.load()) metadata_cache[k]={now,std::nullopt};
+                }
+                throw;
+            }
+        }
+
+        std::vector<savlink::fsproto::DirectoryEntry> list_cached(const std::string& path)
+        {
+            const auto k=key(path);
+            const auto now=std::chrono::steady_clock::now();
+            {
+                std::lock_guard lock(cache_mutex);
+                auto it=listing_cache.find(k);
+                if(it!=listing_cache.end() && now-it->second.first<std::chrono::seconds(3))
+                    return it->second.second;
+            }
+            const auto seen=generation.load();
+            auto value=metadata_client.list(path);
+            std::lock_guard lock(cache_mutex);
+            if(seen!=generation.load()) return value;
+            listing_cache[k]={now,value};
+            if(listing_cache.size()>512) listing_cache.erase(listing_cache.begin());
+            return value;
+        }
+
+        void invalidate(const std::string& path={})
+        {
+            std::lock_guard lock(cache_mutex);
+            ++generation;
+            if(path.empty()) { metadata_cache.clear(); listing_cache.clear(); return; }
+            const auto k=key(path);
+            metadata_cache.erase(k);
+            listing_cache.erase(k);
+            const auto slash=k.find_last_of('/');
+            listing_cache.erase(slash==std::string::npos?std::string{}:k.substr(0,slash));
+        }
     };
 
     struct OpenContext
     {
+        std::uint64_t next_read_offset{};
+        std::uint64_t read_ahead_generation{};
         std::string path;
         std::uint64_t remote_handle{};
         std::uint64_t size{};
@@ -77,6 +167,9 @@ namespace
         PVOID dir_buffer{};
         bool directory{};
         bool writable{};
+        std::mutex read_mutex;
+        std::uint64_t read_ahead_offset{};
+        std::vector<std::uint8_t> read_ahead;
     };
 
     std::string utf8(PWSTR value)
@@ -227,7 +320,7 @@ namespace
         (void)security;
         try
         {
-            const auto metadata = state(fs)->client.stat(utf8(file_name));
+            const auto metadata = state(fs)->stat_cached(utf8(file_name));
             if (attributes)
             {
                 *attributes = metadata.attributes;
@@ -252,12 +345,12 @@ namespace
     // Reopens (never truncates) a file whose connection was replaced.
     void refresh_handle(MountState* mount, OpenContext* context)
     {
-        if (context->directory || mount->client.handle_is_current(context->remote_handle)) return;
-        context->remote_handle = mount->client.open({context->path,
+        if (context->directory || mount->io_client.handle_is_current(context->remote_handle)) return;
+        context->remote_handle = mount->io_client.open({context->path,
             context->writable ? savlink::fsproto::AccessMode::read_write
                               : savlink::fsproto::AccessMode::read,
             savlink::fsproto::CreateMode::open_existing});
-        context->session_generation = mount->client.session_generation();
+        context->session_generation = mount->io_client.session_generation();
     }
 
     NTSTATUS open_remote(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options,
@@ -273,7 +366,7 @@ namespace
 
             auto context = std::make_unique<OpenContext>();
             context->path = utf8(file_name);
-            const auto metadata = state(fs)->client.stat(context->path);
+            const auto metadata = state(fs)->stat_cached(context->path);
             context->directory = metadata.type == savlink::fsproto::EntryType::directory;
             if (context->directory && (create_options & 0x00000040U /* FILE_NON_DIRECTORY_FILE */))
                 return STATUS_FILE_IS_A_DIRECTORY;
@@ -284,13 +377,13 @@ namespace
             context->writable = (granted_access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
             if (!context->directory)
             {
-                context->remote_handle = state(fs)->client.open({
+                context->remote_handle = state(fs)->io_client.open({
                     context->path,
                     context->writable
                         ? savlink::fsproto::AccessMode::read_write
                         : savlink::fsproto::AccessMode::read,
                     savlink::fsproto::CreateMode::open_existing});
-                context->session_generation = state(fs)->client.session_generation();
+                context->session_generation = state(fs)->io_client.session_generation();
             }
             fill_file_info(metadata, info);
             *file_context = context.release();
@@ -315,7 +408,7 @@ namespace
             context->path = utf8(file_name);
             if ((file_attributes & FILE_ATTRIBUTE_DIRECTORY) || (create_options & 0x00000001U))
             {
-                state(fs)->client.make_directory(context->path);
+                state(fs)->io_client.make_directory(context->path);
                 context->directory = true;
             }
             else
@@ -324,11 +417,11 @@ namespace
                     ? savlink::fsproto::AccessMode::read_write
                     : savlink::fsproto::AccessMode::write;
                 context->writable = true;
-                context->remote_handle = state(fs)->client.open({
+                context->remote_handle = state(fs)->io_client.open({
                     context->path, access, savlink::fsproto::CreateMode::create_new});
-                context->session_generation = state(fs)->client.session_generation();
+                context->session_generation = state(fs)->io_client.session_generation();
             }
-            const auto metadata = state(fs)->client.stat(context->path);
+            const auto metadata = state(fs)->stat_fresh(context->path);
             context->size = metadata.size;
             fill_file_info(metadata, info);
             *file_context = context.release();
@@ -345,7 +438,7 @@ namespace
     {
         auto* context = static_cast<OpenContext*>(file_context);
         if (!context || !state(fs)->writable || !(flags & FspCleanupDelete)) return;
-        try { state(fs)->client.remove(context->path, false); }
+        try { state(fs)->io_client.remove(context->path, false); state(fs)->invalidate(); }
         catch (...) {}
     }
 
@@ -356,9 +449,9 @@ namespace
         if (context->dir_buffer)
             FspFileSystemDeleteDirectoryBuffer(&context->dir_buffer);
         if (!context->directory && context->remote_handle &&
-            context->session_generation == state(fs)->client.session_generation())
+            context->session_generation == state(fs)->io_client.session_generation())
         {
-            try { state(fs)->client.close(context->remote_handle); }
+            try { state(fs)->io_client.close(context->remote_handle); }
             catch (...) {}
         }
     }
@@ -371,6 +464,7 @@ namespace
         {
             auto* context = static_cast<OpenContext*>(file_context);
             if (!context || context->directory) return STATUS_FILE_IS_A_DIRECTORY;
+            std::lock_guard read_lock(context->read_mutex);
             *transferred = 0;
             if (length == 0) return STATUS_SUCCESS;
             // The file size was captured by OPEN/WRITE. Do not issue a separate STAT RPC
@@ -386,7 +480,7 @@ namespace
                     available));
             if (bounded_length == 0) return STATUS_END_OF_FILE;
 
-            auto& client = state(fs)->client;
+            auto& client = state(fs)->io_client;
             std::vector<std::uint8_t> bytes;
             refresh_handle(state(fs), context);
             for (int attempt = 0; attempt < 2; ++attempt)
@@ -403,7 +497,25 @@ namespace
 
                 try
                 {
-                    bytes = client.read(context->remote_handle, offset, bounded_length);
+                    const auto current_generation = state(fs)->generation.load();
+                    if (context->read_ahead_generation != current_generation ||
+                        offset < context->read_ahead_offset ||
+                        offset + bounded_length > context->read_ahead_offset + context->read_ahead.size())
+                    {
+                        const bool sequential = offset != 0 && offset == context->next_read_offset;
+                        const auto fetch_length = sequential
+                            ? static_cast<std::uint32_t>(std::min<std::uint64_t>(savlink::fsproto::max_io_chunk, available))
+                            : bounded_length;
+                        context->read_ahead_generation = current_generation;
+                        context->read_ahead = client.read(context->remote_handle, offset, fetch_length);
+                        context->read_ahead_offset = offset;
+                    }
+                    const auto buffer_offset = static_cast<std::size_t>(offset - context->read_ahead_offset);
+                    const auto available_ahead = context->read_ahead.size() - buffer_offset;
+                    const auto copy_length = std::min<std::size_t>(bounded_length, available_ahead);
+                    bytes.assign(context->read_ahead.begin() + static_cast<std::ptrdiff_t>(buffer_offset),
+                                 context->read_ahead.begin() + static_cast<std::ptrdiff_t>(buffer_offset + copy_length));
+                    context->next_read_offset = offset + copy_length;
                     break;
                 }
                 catch (const std::exception& read_error)
@@ -438,14 +550,14 @@ namespace
             auto* context = static_cast<OpenContext*>(file_context);
             if (!context || context->directory) return STATUS_FILE_IS_A_DIRECTORY;
             if (context->remote_handle &&
-                context->session_generation == state(fs)->client.session_generation())
-                state(fs)->client.close(context->remote_handle);
+                context->session_generation == state(fs)->io_client.session_generation())
+                state(fs)->io_client.close(context->remote_handle);
             context->writable = true;
-            context->remote_handle = state(fs)->client.open({context->path,
+            context->remote_handle = state(fs)->io_client.open({context->path,
                 savlink::fsproto::AccessMode::read_write,
                 savlink::fsproto::CreateMode::create_always});
-            context->session_generation = state(fs)->client.session_generation();
-            const auto metadata = state(fs)->client.stat(context->path);
+            context->session_generation = state(fs)->io_client.session_generation();
+            const auto metadata = state(fs)->stat_fresh(context->path);
             context->size = metadata.size;
             fill_file_info(metadata, info);
             return STATUS_SUCCESS;
@@ -465,24 +577,24 @@ namespace
             *transferred = 0;
             if (constrained_io)
             {
-                const auto current = state(fs)->client.stat(context->path).size;
+                const auto current = state(fs)->stat_fresh(context->path).size;
                 context->size = current;
                 if (offset >= current)
                 {
-                    if (info) fill_file_info(state(fs)->client.stat(context->path), info);
+                    if (info) fill_file_info(state(fs)->stat_fresh(context->path), info);
                     return STATUS_SUCCESS;
                 }
                 length = static_cast<ULONG>(std::min<std::uint64_t>(length, current - offset));
             }
             else if (write_to_eof)
             {
-                offset = state(fs)->client.stat(context->path).size;
+                offset = state(fs)->stat_fresh(context->path).size;
             }
             std::vector<std::uint8_t> bytes(length);
             if (length) std::memcpy(bytes.data(), buffer, length);
             refresh_handle(state(fs), context);
-            *transferred = state(fs)->client.write(context->remote_handle, offset, bytes);
-            const auto metadata = state(fs)->client.stat(context->path);
+            *transferred = state(fs)->io_client.write(context->remote_handle, offset, bytes);
+            const auto metadata = state(fs)->stat_fresh(context->path);
             context->size = metadata.size;
             fill_file_info(metadata, info);
             return STATUS_SUCCESS;
@@ -500,9 +612,9 @@ namespace
                 if (state(fs)->writable && !context->directory && context->writable)
                 {
                     refresh_handle(state(fs), context);
-                    state(fs)->client.flush(context->remote_handle);
+                    state(fs)->io_client.flush(context->remote_handle);
                 }
-                if (info) fill_file_info(state(fs)->client.stat(context->path), info);
+                if (info) fill_file_info(state(fs)->stat_fresh(context->path), info);
             }
             return STATUS_SUCCESS;
         }
@@ -516,7 +628,7 @@ namespace
         {
             auto* context = static_cast<OpenContext*>(file_context);
             if (!context) return STATUS_INVALID_PARAMETER;
-            fill_file_info(state(fs)->client.stat(context->path), info);
+            fill_file_info(state(fs)->stat_cached(context->path), info);
             return STATUS_SUCCESS;
         }
         catch (const std::exception& error) { return map_exception(error); }
@@ -559,7 +671,7 @@ namespace
             auto* context = static_cast<OpenContext*>(file_context);
             if (context && info)
             {
-                const auto metadata = state(fs)->client.stat(context->path);
+                const auto metadata = state(fs)->stat_fresh(context->path);
                 context->size = metadata.size;
                 fill_file_info(metadata, info);
             }
@@ -576,26 +688,26 @@ namespace
             if (!state(fs)->writable) return STATUS_MEDIA_WRITE_PROTECTED;
             auto* context = static_cast<OpenContext*>(file_context);
             if (!context || context->directory) return STATUS_FILE_IS_A_DIRECTORY;
-            const auto current = state(fs)->client.stat(context->path).size;
+            const auto current = state(fs)->stat_fresh(context->path).size;
             if (size == 0 && current != 0)
             {
                 if (context->remote_handle &&
-                    context->session_generation == state(fs)->client.session_generation())
-                    state(fs)->client.close(context->remote_handle);
-                context->remote_handle = state(fs)->client.open({context->path,
+                    context->session_generation == state(fs)->io_client.session_generation())
+                    state(fs)->io_client.close(context->remote_handle);
+                context->remote_handle = state(fs)->io_client.open({context->path,
                     savlink::fsproto::AccessMode::read_write,
                     savlink::fsproto::CreateMode::truncate_existing});
-                context->session_generation = state(fs)->client.session_generation();
+                context->session_generation = state(fs)->io_client.session_generation();
             }
             else if (size > current)
             {
                 std::vector<std::uint8_t> tail{0};
                 refresh_handle(state(fs), context);
-                (void)state(fs)->client.write(context->remote_handle, size - 1, tail);
+                (void)state(fs)->io_client.write(context->remote_handle, size - 1, tail);
             }
             else if (size < current)
                 return STATUS_NOT_SUPPORTED;
-            const auto metadata = state(fs)->client.stat(context->path);
+            const auto metadata = state(fs)->stat_fresh(context->path);
             context->size = metadata.size;
             fill_file_info(metadata, info);
             return STATUS_SUCCESS;
@@ -610,9 +722,9 @@ namespace
             if (!state(fs)->writable) return STATUS_MEDIA_WRITE_PROTECTED;
             auto* context = static_cast<OpenContext*>(file_context);
             if (!context) return STATUS_INVALID_PARAMETER;
-            const auto metadata = state(fs)->client.stat(context->path);
+            const auto metadata = state(fs)->stat_fresh(context->path);
             if (metadata.type == savlink::fsproto::EntryType::directory &&
-                !state(fs)->client.list(context->path).empty()) return STATUS_DIRECTORY_NOT_EMPTY;
+                !(state(fs)->invalidate(context->path), state(fs)->list_cached(context->path)).empty()) return STATUS_DIRECTORY_NOT_EMPTY;
             return STATUS_SUCCESS;
         }
         catch (const std::exception& error) { return map_exception(error); }
@@ -627,8 +739,9 @@ namespace
             auto* context = static_cast<OpenContext*>(file_context);
             if (!context) return STATUS_INVALID_PARAMETER;
             const auto destination = utf8(new_file_name);
-            state(fs)->client.rename(context->path, destination, replace_if_exists != FALSE);
+            state(fs)->io_client.rename(context->path, destination, replace_if_exists != FALSE);
             context->path = destination;
+            state(fs)->invalidate();
             (void)file_name;
             return STATUS_SUCCESS;
         }
@@ -648,7 +761,7 @@ namespace
         {
             try
             {
-                const auto entries = state(fs)->client.list(context->path);
+                const auto entries = state(fs)->list_cached(context->path);
                 for (const auto& entry : entries)
                 {
                     const auto name = wide(entry.name);
@@ -685,7 +798,7 @@ namespace
             auto* parent = static_cast<OpenContext*>(parent_context);
             if (!parent || !parent->directory) return STATUS_NOT_A_DIRECTORY;
             const auto path = join_path(parent->path, file_name);
-            const auto metadata = state(fs)->client.stat(path);
+            const auto metadata = state(fs)->stat_cached(path);
             const auto name = std::wstring(file_name);
             const auto bytes = name.size() * sizeof(wchar_t);
             std::memset(dir_info, 0, sizeof(FSP_FSCTL_DIR_INFO));

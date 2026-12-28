@@ -317,6 +317,9 @@ namespace
 
         void write(const std::vector<std::uint8_t>& data)
         {
+            constexpr std::size_t send_batch_limit = 256 * 1024;
+            std::vector<BYTE> pending;
+            pending.reserve(send_batch_limit);
             std::size_t offset = 0;
             while (offset < data.size()) {
                 const auto count = std::min<std::size_t>(data.size() - offset, sizes_.cbMaximumMessage);
@@ -330,9 +333,14 @@ namespace
                 SecBufferDesc desc{SECBUFFER_VERSION, 4, b};
                 check_status(EncryptMessage(context_, 0, &desc, 0), "EncryptMessage");
                 const auto total = b[0].cbBuffer + b[1].cbBuffer + b[2].cbBuffer;
-                send_all(socket_, buffer.data(), total);
+                if(!pending.empty() && pending.size()+total>send_batch_limit) {
+                    send_all(socket_, pending.data(), pending.size());
+                    pending.clear();
+                }
+                pending.insert(pending.end(), buffer.data(), buffer.data()+total);
                 offset += count;
             }
+            if(!pending.empty()) send_all(socket_, pending.data(), pending.size());
         }
 
         void read_exact(std::uint8_t* output, std::size_t wanted)
@@ -350,10 +358,10 @@ namespace
                 plain_offset_ = 0;
 
                 if (cipher_.empty() || cipher_needs_more_) {
-                    std::array<BYTE, 16 * 1024> chunk{};
+                    std::array<BYTE, 64 * 1024> chunk{};
                     const int n = recv(socket_, reinterpret_cast<char*>(chunk.data()), static_cast<int>(chunk.size()), 0);
                     if (n <= 0) throw std::runtime_error("TLS peer disconnected or read timed out");
-                    if (cipher_.size() + static_cast<std::size_t>(n) > 64 * 1024)
+                    if (cipher_.size() + static_cast<std::size_t>(n) > 128 * 1024)
                         throw std::runtime_error("TLS record buffer exceeded its safety limit");
                     cipher_.insert(cipher_.end(), chunk.begin(), chunk.begin() + n);
                     cipher_needs_more_ = false;
@@ -454,10 +462,9 @@ namespace
         return {id, random};
     }
 
-    const savlink::trust::TrustedPeer& require_pin(const std::string& id)
+    savlink::trust::TrustedPeer require_pin(const std::string& id)
     {
-        static thread_local std::vector<savlink::trust::TrustedPeer> peers;
-        peers = savlink::trust::list_trusted_peers();
+        const auto peers = savlink::trust::list_trusted_peers();
         const auto it = std::find_if(peers.begin(), peers.end(), [&](const auto& p) { return p.device_id == id; });
         if (it == peers.end() || it->public_key_hex.empty() || it->public_key_hex == "-")
             throw std::runtime_error("Peer is not trusted with a full pinned public key: " + id);
@@ -503,14 +510,14 @@ namespace
         const auto exporter = export_key(context);
         const auto transcript = savlink::session::build_auth_transcript(client_id, server_id, exporter, client_nonce, server_nonce);
         if (server) {
-            const auto& pin = require_pin(client_id);
+            const auto pin = require_pin(client_id);
             auto client_signature = recv_blob(tls, 64);
             if (!savlink::identity::verify_signature(pin.public_key_hex, transcript, client_signature))
                 throw std::runtime_error("Client device signature invalid; session rejected");
             send_blob(tls, savlink::identity::sign_challenge(transcript));
         } else {
             send_blob(tls, savlink::identity::sign_challenge(transcript));
-            const auto& pin = require_pin(server_id);
+            const auto pin = require_pin(server_id);
             auto server_signature = recv_blob(tls, 64);
             if (!savlink::identity::verify_signature(pin.public_key_hex, transcript, server_signature))
                 throw std::runtime_error("Server device signature invalid; session rejected");
@@ -866,6 +873,14 @@ namespace
     }
     SocketHandle connect_loopback_or_host(const char* host, std::uint16_t port)
     {
+        static std::mutex cooldown_mutex;
+        static std::chrono::steady_clock::time_point last_failure{};
+        {
+            std::lock_guard lock(cooldown_mutex);
+            if(last_failure.time_since_epoch().count()!=0 &&
+               std::chrono::steady_clock::now()-last_failure<std::chrono::seconds(5))
+                throw std::runtime_error("Secure peer connection recently failed; retry deferred for 5 seconds");
+        }
         addrinfo hints{}; hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM; hints.ai_protocol = IPPROTO_TCP;
         addrinfo* list = nullptr;
         const auto service = std::to_string(port);
@@ -875,11 +890,30 @@ namespace
         for (auto* p = list; p; p = p->ai_next) {
             Socket s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
             if (s == invalid_socket) continue;
-            if (connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) { result = SocketHandle(s); connected = true; break; }
+            u_long nonblocking=1;
+            ioctlsocket(s,FIONBIO,&nonblocking);
+            const int rc=connect(s,p->ai_addr,static_cast<int>(p->ai_addrlen));
+            if(rc==0) connected=true;
+            else if(WSAGetLastError()==WSAEWOULDBLOCK || WSAGetLastError()==WSAEINPROGRESS) {
+                fd_set write_set; FD_ZERO(&write_set); FD_SET(s,&write_set);
+                timeval timeout{3,0};
+                if(select(0,nullptr,&write_set,nullptr,&timeout)>0) {
+                    int error=0; int size=sizeof(error);
+                    getsockopt(s,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&error),&size);
+                    connected=(error==0);
+                }
+            }
+            nonblocking=0;
+            ioctlsocket(s,FIONBIO,&nonblocking);
+            if(connected) { result=SocketHandle(s); break; }
             closesocket(s);
         }
         freeaddrinfo(list);
-        if (!connected) throw std::runtime_error("Could not connect to secure listener");
+        if(!connected) {
+            std::lock_guard lock(cooldown_mutex);
+            last_failure=std::chrono::steady_clock::now();
+            throw std::runtime_error("Could not connect to secure listener within 3 seconds");
+        }
         set_timeouts(result.get());
         return result;
     }
@@ -1207,8 +1241,10 @@ namespace savlink::secure
         std::cout << "Approved share: " << validated_share.root().string() << "\n";
         std::cout << "Accepting up to 16 concurrent authenticated client sessions. Press Ctrl+C to stop.\n";
         auto active_clients = std::make_shared<std::atomic<unsigned int>>(0);
-        // Schannel/CNG credential creation is serialized; authenticated file sessions remain concurrent.
-        static std::mutex tls_setup_mutex;
+        // Create the server certificate and Schannel credentials once per listener.
+        // Each client still receives an independent SecurityContext.
+        auto server_certificate = std::make_shared<EphemeralCertificate>();
+        auto server_credentials = std::make_shared<Credentials>(true, server_certificate->get());
         const auto approved_root = validated_share.root();
         for (;;)
         {
@@ -1226,7 +1262,7 @@ namespace savlink::secure
             {
                 SocketHandle connection(accepted);
                 std::thread([connection = std::move(connection), approved_root,
-                             allow_write, active_clients]() mutable
+                             allow_write, active_clients, server_credentials]() mutable
                 {
                     struct ClientCounter
                     {
@@ -1236,15 +1272,8 @@ namespace savlink::secure
                     try
                     {
                         set_timeouts(connection.get());
-                        std::unique_ptr<EphemeralCertificate> certificate;
-                        std::unique_ptr<Credentials> credentials;
                         SecurityContext context;
                         std::unique_ptr<TlsStream> tls;
-                        {
-                            std::lock_guard setup_lock(tls_setup_mutex);
-                            certificate = std::make_unique<EphemeralCertificate>();
-                            credentials = std::make_unique<Credentials>(true, certificate->get());
-                        }
                         {
                             // Unauthenticated peers get 30 seconds in total.
                             std::mutex deadline_mutex;
@@ -1254,7 +1283,7 @@ namespace savlink::secure
                                 deadline_cv.wait_for(lock, stop, std::chrono::seconds(30), [] { return false; });
                                 if (!stop.stop_requested()) shutdown(s, SD_BOTH);
                             });
-                            tls_handshake(connection.get(), true, *credentials, context);
+                            tls_handshake(connection.get(), true, *server_credentials, context);
                             tls = std::make_unique<TlsStream>(connection.get(), context.get());
                             authenticate(*tls, context.get(), true);
                         }
@@ -1262,7 +1291,7 @@ namespace savlink::secure
                         setsockopt(connection.get(), SOL_SOCKET, SO_RCVTIMEO,
                                    reinterpret_cast<const char*>(&idle_timeout), sizeof(idle_timeout));
                         serve_filesystem(*tls, approved_root, allow_write);
-                        send_close_notify(connection.get(), true, *credentials, context);
+                        send_close_notify(connection.get(), true, *server_credentials, context);
                     }
                     catch (const std::exception& error)
                     {

@@ -31,21 +31,31 @@ final class SavLinkShareServer {
     private final Context context;
     private final AndroidIdentity identity;
     private volatile List<TreeRoot> trees=Collections.emptyList();
+    private static final long PATH_CACHE_TTL_MS=3000;
+    private static final int PATH_CACHE_LIMIT=512;
+    private final LinkedHashMap<String,PathCacheEntry> pathCache=new LinkedHashMap<>(64,0.75f,true);
+    private final Object pathCacheLock=new Object();
     private final ContentResolver resolver;
     private final Status status;
     private volatile boolean running=true;
     private volatile ServerSocket listener;
     private final Set<SSLSocket> clients=ConcurrentHashMap.newKeySet();
     private volatile String sessionStage="idle";
+    private final Object mutationLock=new Object();
 
     private static final class SessionState {
         final Map<Long,ParcelFileDescriptor> handles=new ConcurrentHashMap<>();
         final Map<Long,Uri> handleUris=new ConcurrentHashMap<>();
+        final Map<Long,InputStream> streams=new ConcurrentHashMap<>();
+        final Map<Long,Long> streamPositions=new ConcurrentHashMap<>();
         long nextHandle=1;
         void closeAll() {
             for(ParcelFileDescriptor fd:handles.values()) try{fd.close();}catch(Exception ignored){}
+            for(InputStream stream:streams.values()) try{stream.close();}catch(Exception ignored){}
             handles.clear();
             handleUris.clear();
+            streams.clear();
+            streamPositions.clear();
         }
     }
 
@@ -188,7 +198,14 @@ final class SavLinkShareServer {
         out.writeInt(b.length); out.write(b); out.flush();
     }
 
-    private synchronized byte[] dispatch(SessionState session,int op,byte[] p) throws Exception {
+    private byte[] dispatch(SessionState session,int op,byte[] p) throws Exception {
+        if(op==OP_WRITE||op==OP_MKDIR||op==OP_RENAME||op==OP_REMOVE||op==OP_FLUSH) {
+            synchronized(mutationLock) { return dispatchInternal(session,op,p); }
+        }
+        return dispatchInternal(session,op,p);
+    }
+
+    private byte[] dispatchInternal(SessionState session,int op,byte[] p) throws Exception {
         Reader r=new Reader(p); Writer w=new Writer();
         if(op==OP_WRITE||op==OP_MKDIR||op==OP_RENAME||op==OP_REMOVE||op==OP_FLUSH) requireWritable();
         switch(op) {
@@ -200,8 +217,7 @@ final class SavLinkShareServer {
             status.update("Directory listing: "+(path.isEmpty()?"/":path)+" — "+children.size()+" entries ("+folders+" folders, "+(children.size()-folders)+" files)");
             w.u32(children.size());
             for(Child c:children) {
-                Meta m=metadata(c.uri);
-                w.string16(c.name); w.u8(m.directory?1:0); w.u64(m.size);
+                w.string16(c.name); w.u8(c.directory?1:0); w.u64(c.size);
             }
             return w.bytes();
         }
@@ -254,6 +270,12 @@ final class SavLinkShareServer {
             }
             long handle=session.nextHandle++;
             if(fd!=null) session.handles.put(handle,fd);
+            else if(access==1) {
+                InputStream stream=resolver.openInputStream(doc);
+                if(stream==null) throw new IOException("Storage provider returned no readable stream");
+                session.streams.put(handle,stream);
+                session.streamPositions.put(handle,0L);
+            }
             session.handleUris.put(handle,doc);
             w.u64(handle); return w.bytes();
         }
@@ -270,6 +292,35 @@ final class SavLinkShareServer {
                     if(e.errno!=OsConstants.ESPIPE && e.errno!=OsConstants.EINVAL) throw new IOException("Read failed: "+e.getMessage(),e);
                 }
             }
+            InputStream stream=session.streams.get(h);
+            if(stream!=null) {
+                long position=session.streamPositions.getOrDefault(h,0L);
+                if(off<position) {
+                    stream.close();
+                    stream=resolver.openInputStream(doc);
+                    if(stream==null) throw new IOException("Storage provider returned no readable stream");
+                    session.streams.put(h,stream);
+                    position=0;
+                }
+                byte[] discard=new byte[8192];
+                while(position<off) {
+                    long skipped=stream.skip(off-position);
+                    if(skipped>0) { position+=skipped; continue; }
+                    int one=stream.read();
+                    if(one<0) return new byte[0];
+                    position++;
+                }
+                byte[] result=new byte[len];
+                int total=0;
+                while(total<len) {
+                    int n=stream.read(result,total,len-total);
+                    if(n<0) break;
+                    if(n==0) continue;
+                    total+=n; position+=n;
+                }
+                session.streamPositions.put(h,position);
+                return total==len?result:Arrays.copyOf(result,total);
+            }
             return readDocumentAt(doc,off,len);
         }
         case OP_WRITE: {
@@ -282,12 +333,12 @@ final class SavLinkShareServer {
         case OP_FLUSH: { long h=r.u64(); r.done(); Os.fsync(needHandle(session,h).getFileDescriptor()); return w.bytes(); }
         case OP_CLOSE: {
             if(p.length==0) { session.closeAll(); throw new EOFException("Client closed filesystem session"); }
-            long h=r.u64(); r.done(); Uri doc=session.handleUris.remove(h); if(doc==null) throw new IOException("Invalid file handle"); ParcelFileDescriptor fd=session.handles.remove(h); if(fd!=null) fd.close(); return w.bytes();
+            long h=r.u64(); r.done(); Uri doc=session.handleUris.remove(h); if(doc==null) throw new IOException("Invalid file handle"); ParcelFileDescriptor fd=session.handles.remove(h); if(fd!=null) fd.close(); InputStream stream=session.streams.remove(h); if(stream!=null) stream.close(); session.streamPositions.remove(h); return w.bytes();
         }
         case OP_MKDIR: {
             String path=r.string(); r.done(); requireInsideFolder(path); Uri parent=resolve(parent(path));
             Uri made=DocumentsContract.createDocument(resolver,parent,DocumentsContract.Document.MIME_TYPE_DIR,leaf(path));
-            if(made==null) throw new IOException("Could not create directory"); return w.bytes();
+            if(made==null) throw new IOException("Could not create directory"); clearPathCache(); return w.bytes();
         }
         case OP_RENAME: {
             String from=r.string(),to=r.string(); int replace=r.u8(); r.done();
@@ -355,6 +406,7 @@ final class SavLinkShareServer {
             }
             if(backup!=null && !DocumentsContract.deleteDocument(resolver,backup))
                 Log.w("SavLinkShare","Rename succeeded but the temporary destination backup could not be deleted");
+            clearPathCache();
             return w.bytes();
         }
         case OP_REMOVE: {
@@ -365,6 +417,7 @@ final class SavLinkShareServer {
             if(m.directory && recursive==1) deleteTree(doc);
             else if(m.directory && !listChildren(doc).isEmpty()) throw new IOException("Directory is not empty");
             if(!DocumentsContract.deleteDocument(resolver,doc)) throw new IOException("Provider could not delete document");
+            clearPathCache();
             return w.bytes();
         }
         case OP_LOCK: case OP_UNLOCK: {
@@ -444,6 +497,7 @@ final class SavLinkShareServer {
 
     synchronized void updateTrees(List<Uri> selectedTrees) {
         trees=buildRoots(selectedTrees);
+        clearPathCache();
         status.update("Shared folders updated ("+trees.size()+"). Refresh the SavLink drive in Windows Explorer.");
     }
 
@@ -482,6 +536,35 @@ final class SavLinkShareServer {
         throw new FileNotFoundException("Shared folder not found: "+name);
     }
 
+    private static final class PathCacheEntry {
+        final Uri document; final long expiresAt;
+        PathCacheEntry(Uri d,long e){document=d;expiresAt=e;}
+    }
+
+    private void clearPathCache() {
+        synchronized(pathCacheLock) { pathCache.clear(); }
+    }
+
+    private Uri cachedPath(String path) {
+        String key=path.toLowerCase(Locale.ROOT);
+        long now=System.currentTimeMillis();
+        synchronized(pathCacheLock) {
+            PathCacheEntry entry=pathCache.get(key);
+            if(entry==null) return null;
+            if(entry.expiresAt<=now) { pathCache.remove(key); return null; }
+            return entry.document;
+        }
+    }
+
+    private void cachePath(String path,Uri document) {
+        String key=path.toLowerCase(Locale.ROOT);
+        synchronized(pathCacheLock) {
+            pathCache.put(key,new PathCacheEntry(document,System.currentTimeMillis()+PATH_CACHE_TTL_MS));
+            while(pathCache.size()>PATH_CACHE_LIMIT)
+                pathCache.remove(pathCache.entrySet().iterator().next().getKey());
+        }
+    }
+
     private Uri resolve(String path) throws Exception {
         if(path==null||path.indexOf('\0')>=0) throw new IOException("Invalid relative path");
         String relative=path.replace('\\','/');
@@ -491,6 +574,8 @@ final class SavLinkShareServer {
             if(trees.isEmpty()) throw new FileNotFoundException("No folders are currently shared");
             return trees.get(0).document;
         }
+        Uri cached=cachedPath(relative);
+        if(cached!=null) return cached;
         String[] parts=relative.split("/");
         TreeRoot selected=rootForPath(relative);
         Uri current=selected.document;
@@ -505,6 +590,7 @@ final class SavLinkShareServer {
             if(found==null) throw new FileNotFoundException("Path not found: "+relative);
             current=found;
         }
+        cachePath(relative,current);
         return current;
     }
 
