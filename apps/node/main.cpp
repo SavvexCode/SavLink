@@ -304,9 +304,23 @@ int main(int argc, char* argv[])
             if (argc != 3)
                 throw std::invalid_argument("Usage: savlink-node --pair-connect-auto trusted-device-id");
             const auto discovered = savlink::network::wait_for_peer(argv[2]);
+            const auto pair_host = !discovered.ipv4_address.empty()
+                ? discovered.ipv4_address
+                : discovered.ipv6_address + "%" + std::to_string(discovered.ipv6_scope_id);
             std::cout << "Pairing with discovered device " << discovered.name << " at "
-                      << discovered.ipv4_address << ':' << discovered.tcp_port << "\n";
-            savlink::pairing::run_pair_client(discovered.ipv4_address, discovered.tcp_port, true);
+                      << pair_host << ':' << discovered.tcp_port << "\n";
+            try {
+                if (!discovered.ipv4_address.empty()) {
+                    savlink::pairing::run_pair_client(discovered.ipv4_address, discovered.tcp_port, true);
+                } else {
+                    savlink::pairing::run_pair_client(pair_host, discovered.tcp_port, true);
+                }
+            } catch (const std::exception& ipv4_error) {
+                if (discovered.ipv6_address.empty() || discovered.ipv4_address.empty()) throw;
+                const auto ipv6_host = discovered.ipv6_address + "%" + std::to_string(discovered.ipv6_scope_id);
+                std::cerr << "IPv4 pairing failed (" << ipv4_error.what() << "), trying IPv6 " << ipv6_host << "\n";
+                savlink::pairing::run_pair_client(ipv6_host, discovered.tcp_port, true);
+            }
             return 0;
         }
 
