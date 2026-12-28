@@ -74,9 +74,10 @@ std::wstring widen(const std::string& value) {
 }
 
 QString displayName(const savlink::trust::TrustedPeer& peer) {
-    if (peer.name.rfind("peer-", 0) == 0 || peer.name.empty())
-        return QStringLiteral("Unnamed device");
-    return QString::fromUtf8(peer.name.c_str());
+    if (!peer.name.empty() && peer.name.rfind("peer-", 0) != 0)
+        return QString::fromUtf8(peer.name.c_str());
+    const QString shortId = QString::fromStdString(peer.device_id).left(8).toUpper();
+    return QStringLiteral("SavLink device %1").arg(shortId);
 }
 
 class SavLinkWindow final : public QMainWindow {
@@ -176,6 +177,7 @@ private:
     QLabel* statusLabel{};
     QLineEdit* renameEdit{};
     QPushButton* renameButton{};
+    QPushButton* forgetButton{};
     QLabel* renameLabel{};
     QLabel* driveLabel{};
     std::string renameEditDeviceId;
@@ -980,6 +982,27 @@ private:
         renameButton = actionButton(QStringLiteral("Save device name"));
         detail->addWidget(renameButton);
         connect(renameButton, &QPushButton::clicked, this, [this] { renameSelected(); });
+        forgetButton = actionButton(QStringLiteral("Forget paired device"));
+        detail->addWidget(forgetButton);
+        connect(forgetButton, &QPushButton::clicked, this, [this] {
+            const int row = deviceList->currentRow();
+            if (row < 0 || row >= static_cast<int>(peers.size())) return;
+            const auto peer = peers[static_cast<size_t>(row)];
+            if (sessionIndex(peer.device_id) >= 0) {
+                setStatus(QStringLiteral("Unmount this device before forgetting it."));
+                return;
+            }
+            if (QMessageBox::question(this, QStringLiteral("Forget paired device"),
+                QStringLiteral("Forget %1 and remove its trusted keys?").arg(displayName(peer)),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+            try {
+                savlink::trust::untrust_peer(peer.device_id);
+                refreshPeers();
+                setStatus(QStringLiteral("Paired device forgotten."));
+            } catch (const std::exception& error) {
+                setStatus(QStringLiteral("Could not forget device: %1").arg(QString::fromUtf8(error.what())));
+            }
+        });
         detail->addSpacing(8);
         driveLabel = new QLabel(QStringLiteral("EXPLORER DRIVE"));
         driveLabel->setObjectName(QStringLiteral("eyebrow"));
@@ -1321,6 +1344,7 @@ private:
             renameEdit->setPlaceholderText(QStringLiteral("Pair a device to rename it"));
             renameEdit->setEnabled(false);
             renameButton->setEnabled(false);
+            forgetButton->setEnabled(false);
             renameLabel->setEnabled(false);
             driveBox->setEnabled(false);
             driveLabel->setEnabled(false);
@@ -1343,6 +1367,7 @@ private:
         renameEdit->setEnabled(true);
         renameEdit->setPlaceholderText(QStringLiteral("e.g. Bedroom-PC"));
         renameButton->setEnabled(true);
+        forgetButton->setEnabled(sessionIndex(peer.device_id) < 0);
         renameLabel->setEnabled(true);
         driveBox->setEnabled(true);
         driveLabel->setEnabled(true);
@@ -1513,11 +1538,27 @@ private:
                 GetExitCodeProcess(it->process, &exitCode);
                 CloseHandle(it->process);
                 if (it->event) CloseHandle(it->event);
+                const auto stoppedDrive = it->drive;
+                const auto stoppedLog = appDir / (L"savlink-" + stoppedDrive.substr(0, 1) + L".log");
                 it = sessions.erase(it);
                 changed = true;
-                setStatus(exitCode == ERROR_SUCCESS
-                    ? QStringLiteral("Drive disconnected. Windows has released the mount.")
-                    : QStringLiteral("A mount worker stopped. Check the SavLink drive log for details."));
+                if (exitCode == ERROR_SUCCESS) {
+                    setStatus(QStringLiteral("Drive disconnected. Windows has released the mount."));
+                } else {
+                    QString detail;
+                    QFile diagnostic(QString::fromStdWString(stoppedLog.wstring()));
+                    if (diagnostic.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                        detail = QString::fromUtf8(diagnostic.readAll()).trimmed();
+                        if (detail.size() > 1200) detail = detail.right(1200);
+                    }
+                    const QString message = detail.isEmpty()
+                        ? QStringLiteral("The mount worker stopped without a diagnostic message. Log: %1")
+                            .arg(QString::fromStdWString(stoppedLog.wstring()))
+                        : QStringLiteral("The mount worker stopped (exit code %1).\n\n%2\n\nLog: %3")
+                            .arg(exitCode).arg(detail).arg(QString::fromStdWString(stoppedLog.wstring()));
+                    setStatus(QStringLiteral("Mount failed. See the diagnostic message and drive log."));
+                    QMessageBox::critical(this, QStringLiteral("SavLink mount failed"), message);
+                }
                 continue;
             }
             constexpr ULONGLONG graceMs = 30000;

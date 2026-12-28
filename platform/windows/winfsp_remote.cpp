@@ -879,7 +879,7 @@ namespace
             params.FlushAndPurgeOnCleanup = 1;
             params.UmFileContextIsUserContext2 = 1;
             params.AllowOpenInKernelMode = config->writable ? 0 : 1;
-            wcscpy_s(params.FileSystemName, std::size(params.FileSystemName), L"-SavLink");
+            wcscpy_s(params.FileSystemName, std::size(params.FileSystemName), L"SavLink");
 
             PWSTR device_path = const_cast<PWSTR>(L"" FSP_FSCTL_DISK_DEVICE_NAME);
             NTSTATUS status = FspFileSystemCreate(device_path, &params,
