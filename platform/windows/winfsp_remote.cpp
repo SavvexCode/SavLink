@@ -30,6 +30,7 @@ static_assert(offsetof(FSP_FILE_SYSTEM, Interface) == 728,
               "WinFsp callback interface offset does not match the x64 SDK layout");
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <iterator>
@@ -69,6 +70,8 @@ namespace
     {
         explicit MountState(const char* host, std::uint16_t port, bool writable_mount)
             : metadata_client(host, port), io_client(host, port), writable(writable_mount) {
+            for (auto& client : read_clients)
+                client = std::make_unique<savlink::secure::RemoteFilesystemClient>(host, port);
             char mode[16]{};
             const auto length = GetEnvironmentVariableA("SAVLINK_GAMING_MODE", mode, sizeof(mode));
             if (length > 0 && std::string(mode, length) == "1")
@@ -77,6 +80,7 @@ namespace
 
         savlink::secure::RemoteFilesystemClient metadata_client;
         savlink::secure::RemoteFilesystemClient io_client;
+        std::array<std::unique_ptr<savlink::secure::RemoteFilesystemClient>, 4> read_clients;
         bool writable{};
         std::mutex cache_mutex;
         std::atomic<std::uint64_t> generation{1};
@@ -169,6 +173,8 @@ namespace
         std::uint64_t read_ahead_generation{};
         std::string path;
         std::uint64_t remote_handle{};
+        std::array<std::uint64_t, 4> read_handles{};
+        std::array<std::uint64_t, 4> read_generations{};
         std::uint64_t size{};
         std::uint64_t session_generation{};
         PVOID dir_buffer{};
@@ -461,6 +467,14 @@ namespace
             try { state(fs)->io_client.close(context->remote_handle); }
             catch (...) {}
         }
+        if (!context->directory) {
+            for (std::size_t i = 0; i < context->read_handles.size(); ++i) {
+                if (!context->read_handles[i] || !state(fs)->read_clients[i]) continue;
+                if (context->read_generations[i] != state(fs)->read_clients[i]->session_generation()) continue;
+                try { state(fs)->read_clients[i]->close(context->read_handles[i]); }
+                catch (...) {}
+            }
+        }
     }
 
     NTSTATUS read_remote(FSP_FILE_SYSTEM* fs, PVOID file_context, PVOID buffer,
@@ -512,16 +526,30 @@ namespace
                     std::uint32_t remaining = bounded_length;
                     while (remaining != 0) {
                         const auto block_offset = (current_offset / cache_block_size) * cache_block_size;
-                        const auto block = state(fs)->block_cache.get(
+                        const auto worker_index = static_cast<std::size_t>((block_offset / cache_block_size) % 4U);
+                        auto* mount = state(fs);
+                        const auto block = mount->block_cache.get(
                             context->path, block_offset,
                             [&](const std::string&, std::uint64_t fetch_offset, std::size_t block_length) {
+                                auto& worker = *mount->read_clients[worker_index];
+                                auto& worker_handle = context->read_handles[worker_index];
+                                auto& worker_generation = context->read_generations[worker_index];
+                                if (!worker_handle || !worker.handle_is_current(worker_handle)) {
+                                    worker_handle = worker.open({context->path,
+                                        savlink::fsproto::AccessMode::read,
+                                        savlink::fsproto::CreateMode::open_existing});
+                                    worker_generation = worker.session_generation();
+                                }
                                 const auto available_block = context->size > fetch_offset
                                     ? context->size - fetch_offset : 0;
                                 const auto fetch_length = static_cast<std::uint32_t>(
                                     std::min<std::uint64_t>(block_length, available_block));
                                 if (fetch_length == 0) return std::make_shared<std::vector<std::uint8_t>>();
+                                trace_callback((std::string("ReadWorker[") + std::to_string(worker_index) + "] gen=" +
+                                    std::to_string(worker_generation) + " offset=" + std::to_string(fetch_offset) +
+                                    " length=" + std::to_string(fetch_length)).c_str());
                                 return std::make_shared<std::vector<std::uint8_t>>(
-                                    client.read(context->remote_handle, fetch_offset, fetch_length));
+                                    worker.read(worker_handle, fetch_offset, fetch_length));
                             });
                         const auto buffer_offset = static_cast<std::size_t>(current_offset - block_offset);
                         if (!block || buffer_offset >= block->size()) return STATUS_END_OF_FILE;
