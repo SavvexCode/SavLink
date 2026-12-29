@@ -29,7 +29,8 @@
 
 namespace
 {
-    constexpr std::uint32_t max_read_size = 1024U * 1024U;
+    constexpr std::uint32_t max_read_size = 4U * 1024U * 1024U;
+    constexpr std::uint32_t max_write_size = 1U * 1024U * 1024U;
     constexpr std::size_t max_directory_entries = 10000;
 
     std::filesystem::path parse_relative(const std::string& value)
@@ -599,7 +600,7 @@ namespace savlink::filesystem
         std::uint32_t length) const
     {
         if (length > max_read_size)
-            throw std::length_error("READ request exceeds the 1 MiB limit");
+            throw std::length_error("READ request exceeds the 4 MiB limit");
         const auto relative = parse_relative(relative_file);
         if (relative.empty())
             throw std::invalid_argument("READ path must identify a file");
@@ -794,7 +795,7 @@ namespace savlink::filesystem
     std::uint32_t ReadOnlyShare::write_handle(
         std::uint64_t handle, std::uint64_t offset, const std::vector<std::uint8_t>& bytes)
     {
-        if (bytes.size() > max_read_size)
+        if (bytes.size() > max_write_size)
             throw std::length_error("WRITE request exceeds the 1 MiB limit");
         if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
             bytes.size() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - offset)
@@ -1149,7 +1150,7 @@ namespace savlink::filesystem
         std::uint64_t handle, std::uint64_t offset, std::uint32_t length) const
     {
         if (length > max_read_size)
-            throw std::length_error("READ request exceeds the 1 MiB limit");
+            throw std::length_error("READ request exceeds the 4 MiB limit");
         std::lock_guard lock(handles_mutex_);
         const auto found = handles_.find(handle);
         if (found == handles_.end())

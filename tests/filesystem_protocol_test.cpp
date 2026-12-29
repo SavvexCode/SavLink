@@ -25,6 +25,9 @@ int main()
         ReadRequest read{42, 987654321, 65536};
         const auto read2=decode_read(encode_read(read));
         require(read2.handle==42 && read2.offset==read.offset && read2.length==read.length,"READ round trip");
+        const ReadRequest maximum_read{42, 0, max_read_chunk};
+        require(decode_read(encode_read(maximum_read)).length == max_read_chunk,
+            "maximum 4 MiB READ should round trip");
 
         WriteRequest write{42, 12, {0,1,2,127,128,255}};
         const auto write2=decode_write(encode_write(write));
@@ -52,7 +55,7 @@ int main()
         const auto error2=decode_error(encode_error(error));
         require(error2.code==error.code && error2.message==error.message,"ERROR round trip");
 
-        rejects([]{ (void)encode_read(ReadRequest{1,0,max_io_chunk+1}); },"oversized READ accepted");
+        rejects([]{ (void)encode_read(ReadRequest{1,0,max_read_chunk+1}); },"oversized READ accepted");
         rejects([]{ (void)decode_handle({0,0,0,0,0,0,0,0}); },"zero handle accepted");
         rejects([]{ (void)decode_path({0,3,'a',0,'b'}); },"NUL path accepted");
         rejects([]{ (void)decode_open({0,1,'x',9,0}); },"invalid access mode accepted");

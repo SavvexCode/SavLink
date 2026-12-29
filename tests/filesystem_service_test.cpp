@@ -39,10 +39,18 @@ int main()
             std::ofstream file(base / "share" / "docs" / "nested.txt", std::ios::binary);
             file << "nested";
         }
+        {
+            std::vector<std::uint8_t> large_data(4U * 1024U * 1024U);
+            for (std::size_t i = 0; i < large_data.size(); ++i)
+                large_data[i] = static_cast<std::uint8_t>(i % 251U);
+            std::ofstream file(base / "share" / "large-read.bin", std::ios::binary);
+            file.write(reinterpret_cast<const char*>(large_data.data()),
+                static_cast<std::streamsize>(large_data.size()));
+        }
 
         savlink::filesystem::ReadOnlyShare share(base / "share");
         const auto root_entries = share.list("");
-        require(root_entries.size() == 2, "root listing should return two entries");
+        require(root_entries.size() == 3, "root listing should return three entries");
         require(root_entries[0].name == "docs" && root_entries[0].is_directory,
                 "directory metadata should be correct");
         require(root_entries[1].name == "hello.txt" && root_entries[1].size == 27,
@@ -69,6 +77,14 @@ int main()
         require(std::string(handle_bytes.begin(), handle_bytes.end()) == "remote",
                 "session handle read should return requested bytes");
         share.close_handle(file_handle);
+
+        const auto large_handle = share.open_read("large-read.bin");
+        const auto large_bytes = share.read_handle(large_handle, 0, 4U * 1024U * 1024U);
+        require(large_bytes.size() == 4U * 1024U * 1024U &&
+            large_bytes.front() == 0 && large_bytes.back() == static_cast<std::uint8_t>((large_bytes.size() - 1) % 251U),
+            "host must serve a complete 4 MiB READ request");
+        share.close_handle(large_handle);
+
         bool closed_handle_rejected = false;
         try { (void)share.read_handle(file_handle, 0, 1); }
         catch (const std::exception&) { closed_handle_rejected = true; }

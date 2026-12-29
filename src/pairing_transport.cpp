@@ -6,8 +6,16 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -35,6 +43,91 @@
 
 namespace
 {
+// Pairing uses a separate file from filesystem transport events. A named
+// mutex serializes writes from the desktop's concurrent node child processes.
+void pairing_diagnostic_log(const std::string& message) noexcept
+{
+    static std::mutex log_mutex;
+    try
+    {
+        std::lock_guard lock(log_mutex);
+#ifdef _WIN32
+        HANDLE cross_process_mutex = CreateMutexW(nullptr, FALSE, L"Local\\SavLink.PairingLog.Lock");
+        if (cross_process_mutex)
+        {
+            const DWORD wait_result = WaitForSingleObject(cross_process_mutex, INFINITE);
+            if (wait_result != WAIT_OBJECT_0 && wait_result != WAIT_ABANDONED)
+            {
+                CloseHandle(cross_process_mutex);
+                cross_process_mutex = nullptr;
+            }
+        }
+        struct CrossProcessLogLock
+        {
+            HANDLE value;
+            ~CrossProcessLogLock() { if (value) { ReleaseMutex(value); CloseHandle(value); } }
+        } cross_process_lock{cross_process_mutex};
+#endif
+        std::filesystem::path log_directory;
+#ifdef _WIN32
+        if (const wchar_t* home = _wgetenv(L"SAVLINK_HOME"))
+            log_directory = std::filesystem::path(home).parent_path() / L"Logs";
+        else if (const wchar_t* local = _wgetenv(L"LOCALAPPDATA"))
+            log_directory = std::filesystem::path(local) / L"SavLink" / L"Logs";
+#else
+        if (const char* home = std::getenv("SAVLINK_HOME"))
+            log_directory = std::filesystem::path(home).parent_path() / "Logs";
+        else if (const char* state = std::getenv("XDG_STATE_HOME"))
+            log_directory = std::filesystem::path(state) / "savlink" / "Logs";
+        else if (const char* home_dir = std::getenv("HOME"))
+            log_directory = std::filesystem::path(home_dir) / ".local" / "state" / "savlink" / "Logs";
+        else
+            log_directory = std::filesystem::current_path() / ".savlink" / "Logs";
+#endif
+        std::filesystem::create_directories(log_directory);
+        const auto log_path = log_directory / "pairing.log";
+        std::error_code size_error;
+        if (std::filesystem::file_size(log_path, size_error) > 5U * 1024U * 1024U && !size_error)
+        {
+            const auto previous = log_directory / "pairing.log.1";
+            std::error_code ignored;
+            std::filesystem::remove(previous, ignored);
+            std::filesystem::rename(log_path, previous, ignored);
+        }
+
+        std::string timestamp;
+#ifdef _WIN32
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        char formatted[40]{};
+        std::snprintf(formatted, sizeof(formatted), "%04u-%02u-%02u %02u:%02u:%02u.%03u",
+            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+        timestamp = formatted;
+#else
+        const auto now = std::chrono::system_clock::now();
+        const auto time = std::chrono::system_clock::to_time_t(now);
+        const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now.time_since_epoch()).count() % 1000;
+        std::tm local_time{};
+        localtime_r(&time, &local_time);
+        std::ostringstream formatted;
+        formatted << std::put_time(&local_time, "%Y-%m-%d %H:%M:%S")
+                  << '.' << std::setw(3) << std::setfill('0') << milliseconds;
+        timestamp = formatted.str();
+#endif
+        std::ofstream output(log_path, std::ios::binary | std::ios::app);
+        if (output)
+            output << timestamp << " [pid="
+#ifdef _WIN32
+                   << GetCurrentProcessId()
+#else
+                   << static_cast<unsigned long long>(::getpid())
+#endif
+                   << "] " << message << "\r\n";
+    }
+    catch (...) { /* Pairing diagnostics must never interrupt pairing. */ }
+}
+
 #ifdef _WIN32
 using Socket = SOCKET;
 constexpr Socket bad_socket = INVALID_SOCKET;
@@ -248,6 +341,7 @@ std::string sign_local(const std::string& text)
 
 void server_session(Socket s)
 {
+    pairing_diagnostic_log("server pairing protocol started");
     set_timeout(s);
     const Hello server=local_hello();
     send_line(s,hello_line(server));
@@ -257,21 +351,28 @@ void server_session(Socket s)
     const auto client_sig=split(receive_line(s));
     if (client_sig.size()!=2 || client_sig[0]!="SIGNATURE") throw std::runtime_error("Missing client signature");
     verify_peer_signature(client,data,client_sig[1]);
+    pairing_diagnostic_log("server verified peer cryptographic identity proof");
     send_line(s,"SIGNATURE|"+sign_local(data));
     std::cout<<"Peer identity proof verified.\n";
     const bool local_ok=approve("remote",client);
     send_decision(s,local_ok);
     const bool remote_ok=receive_decision(s);
+    pairing_diagnostic_log(std::string("server pairing approval decisions local=") +
+        (local_ok ? "approved" : "rejected") + " remote=" +
+        (remote_ok ? "approved" : "rejected"));
     if (!local_ok || !remote_ok) {
         send_line(s,"RESULT|REJECTED");
+        pairing_diagnostic_log("server pairing rejected; no trust record saved");
         throw std::runtime_error("Pairing was rejected; no trust record was saved");
     }
     save_peer(client);
     send_line(s,"RESULT|PAIRED");
+    pairing_diagnostic_log("server pairing completed and trusted peer record saved");
     std::cout<<"Pairing completed. Device saved as trusted.\n";
 }
 void client_session(Socket s)
 {
+    pairing_diagnostic_log("client pairing protocol started");
     set_timeout(s);
     const Hello server=parse_hello(receive_line(s));
     const Hello client=local_hello();
@@ -282,14 +383,21 @@ void client_session(Socket s)
     const auto server_sig=split(receive_line(s));
     if (server_sig.size()!=2 || server_sig[0]!="SIGNATURE") throw std::runtime_error("Missing server signature");
     verify_peer_signature(server,data,server_sig[1]);
+    pairing_diagnostic_log("client verified peer cryptographic identity proof");
     std::cout<<"Peer identity proof verified.\n";
     const bool server_ok=receive_decision(s);
     const bool local_ok=approve("server",server);
     send_decision(s,local_ok);
+    pairing_diagnostic_log(std::string("client pairing approval decisions remote=") +
+        (server_ok ? "approved" : "rejected") + " local=" +
+        (local_ok ? "approved" : "rejected"));
     const auto result=split(receive_line(s));
-    if (!server_ok || !local_ok || result.size()!=2 || result[0]!="RESULT" || result[1]!="PAIRED")
+    if (!server_ok || !local_ok || result.size()!=2 || result[0]!="RESULT" || result[1]!="PAIRED") {
+        pairing_diagnostic_log("client pairing rejected; no trust record saved");
         throw std::runtime_error("Pairing was rejected; no trust record was saved");
+    }
     save_peer(server);
+    pairing_diagnostic_log("client pairing completed and trusted peer record saved");
     std::cout<<"Pairing completed. Device saved as trusted.\n";
 }
 
@@ -330,6 +438,8 @@ namespace savlink::pairing
             });
         }
 
+        pairing_diagnostic_log(std::string("pairing listener started port=") +
+            std::to_string(port) + " scope=" + (allow_lan ? "LAN" : "loopback"));
         std::cout<<"SavLink pairing listener waiting on "
                  <<(allow_lan ? "all network interfaces" : "127.0.0.1")
                  <<":"<<port<<(allow_lan ? " (LAN mode; explicit pairing approval required)\n" : " (loopback only)\n");
@@ -340,7 +450,19 @@ namespace savlink::pairing
         socklen_t length=sizeof(peer);
 #endif
         Handle connection{accept(listener.value,reinterpret_cast<sockaddr*>(&peer),&length)};
-        server_session(connection.value);
+        char peer_ip[INET_ADDRSTRLEN]{};
+        inet_ntop(AF_INET, &peer.sin_addr, peer_ip, sizeof(peer_ip));
+        pairing_diagnostic_log(std::string("pairing listener accepted peer=") +
+            (peer_ip[0] ? peer_ip : "unknown") + ":" + std::to_string(ntohs(peer.sin_port)));
+        try { server_session(connection.value); }
+        catch (const std::exception& error) {
+            pairing_diagnostic_log(std::string("server pairing failed: ") + error.what());
+            throw;
+        }
+        catch (...) {
+            pairing_diagnostic_log("server pairing failed with an unknown exception");
+            throw;
+        }
     }
 
     void run_pair_client(std::string_view host,std::uint16_t port,bool allow_remote)
@@ -349,8 +471,11 @@ namespace savlink::pairing
         addrinfo hints{}; hints.ai_family=AF_INET; hints.ai_socktype=SOCK_STREAM;
         addrinfo* list=nullptr;
         const std::string host_text(host), service=std::to_string(port);
-        if (getaddrinfo(host_text.c_str(),service.c_str(),&hints,&list)!=0)
+        pairing_diagnostic_log("pairing client connect attempt host=" + host_text + ":" + service);
+        if (getaddrinfo(host_text.c_str(),service.c_str(),&hints,&list)!=0) {
+            pairing_diagnostic_log("pairing client could not resolve host=" + host_text);
             throw std::runtime_error("Could not resolve pairing host");
+        }
         Handle connection;
         bool connected=false;
         for (auto* p=list;p;p=p->ai_next) {
@@ -364,7 +489,19 @@ namespace savlink::pairing
             close_socket(s);
         }
         freeaddrinfo(list);
-        if (!connected) throw std::runtime_error(allow_remote ? "Could not connect to pairing listener" : "Pairing client only permits loopback hosts unless LAN mode is explicitly enabled");
-        client_session(connection.value);
+        if (!connected) {
+            pairing_diagnostic_log("pairing client TCP connection failed host=" + host_text + ":" + service);
+            throw std::runtime_error(allow_remote ? "Could not connect to pairing listener" : "Pairing client only permits loopback hosts unless LAN mode is explicitly enabled");
+        }
+        pairing_diagnostic_log("pairing client TCP connected host=" + host_text + ":" + service);
+        try { client_session(connection.value); }
+        catch (const std::exception& error) {
+            pairing_diagnostic_log(std::string("client pairing failed: ") + error.what());
+            throw;
+        }
+        catch (...) {
+            pairing_diagnostic_log("client pairing failed with an unknown exception");
+            throw;
+        }
     }
 }

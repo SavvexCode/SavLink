@@ -36,14 +36,17 @@ static_assert(offsetof(FSP_FILE_SYSTEM, Interface) == 728,
 #include <iterator>
 #include <cstddef>
 #include <cstdint>
+#include <condition_variable>
 #include <cstring>
 #include <iostream>
 #include <fstream>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <chrono>
 #include <string>
 #include <thread>
@@ -66,6 +69,315 @@ namespace
         catch (...) {}
     }
 
+    struct OpenContext
+    {
+        std::uint64_t next_read_offset{};
+        std::uint64_t read_ahead_generation{};
+        std::string path;
+        std::uint64_t remote_handle{};
+        std::array<std::uint64_t, 4> read_handles{};
+        std::array<std::uint64_t, 4> read_generations{};
+        std::uint64_t size{};
+        std::int64_t modified_unix_ns{};
+        std::uint64_t session_generation{};
+        PVOID dir_buffer{};
+        bool directory{};
+        bool writable{};
+        std::mutex read_mutex;
+        std::uint64_t read_ahead_offset{};
+        std::vector<std::uint8_t> read_ahead;
+    };
+
+    constexpr std::size_t read_worker_count = 4;
+    // One worker is always left free for foreground reads.
+    constexpr std::size_t max_running_prefetches = read_worker_count - 1;
+    constexpr std::size_t max_queued_prefetches = 8;
+    constexpr std::size_t prefetch_depth = 4;
+
+    // A block the server answered with fewer bytes than the file should hold.
+    // Thrown so that the cache never stores it.
+    struct ShortBlock
+    {
+        std::vector<std::uint8_t> bytes;
+    };
+
+    // Each worker thread is the only user of its own TLS client for reads and of
+    // the matching OpenContext::read_handles slot.
+    class ReadScheduler
+    {
+    public:
+        using Clients = std::array<std::unique_ptr<savlink::secure::RemoteFilesystemClient>, read_worker_count>;
+
+        struct Segment
+        {
+            std::uint64_t block_offset{};
+            std::size_t in_block{};
+            std::size_t count{};
+            std::size_t destination{};
+            std::size_t copied{};
+            bool done{};
+        };
+
+        struct Request
+        {
+            OpenContext* context{};
+            std::string cache_key;
+            std::uint8_t* output{};
+            std::size_t block_size{};
+            std::uint64_t file_size{};
+            std::vector<Segment> segments;
+        };
+
+        ReadScheduler(Clients& clients, savlink::cache::BoundedBlockCache& cache)
+            : clients_(clients), cache_(cache)
+        {
+            try {
+                for (std::size_t i = 0; i < read_worker_count; ++i)
+                    threads_[i] = std::thread([this, i] { run(i); });
+            } catch (...) {
+                stop();
+                throw;
+            }
+        }
+
+        ~ReadScheduler() { stop(); }
+        ReadScheduler(const ReadScheduler&) = delete;
+        ReadScheduler& operator=(const ReadScheduler&) = delete;
+
+        // Returns only after no worker can touch the request again.
+        // Segments left with done == false could not be fetched by any worker.
+        void execute(Request& request)
+        {
+            std::list<Job> jobs;
+            for (std::size_t i = 0; i < request.segments.size(); ++i)
+                jobs.push_back({&request, i, 0U});
+            std::unique_lock lock(mutex_);
+            auto& pending = pending_[&request];
+            pending = jobs.size();
+            foreground_.splice(foreground_.end(), jobs);
+            work_.notify_all();
+            finished_.wait(lock, [&] { return pending == 0; });
+            pending_.erase(&request);
+        }
+
+        void prefetch(const std::string& cache_key, const std::string& path,
+                      std::uint64_t offset, std::size_t length)
+        {
+            std::lock_guard lock(mutex_);
+            if (stopping_ || prefetch_.size() >= max_queued_prefetches) return;
+            auto id = cache_key + '#' + std::to_string(offset);
+            if (!prefetch_ids_.insert(id).second) return;
+            prefetch_.push_back({std::move(id), cache_key, path, offset, length});
+            work_.notify_all();
+        }
+
+    private:
+        struct Job
+        {
+            Request* request{};
+            std::size_t segment{};
+            unsigned excluded{};
+        };
+
+        struct Prefetch
+        {
+            std::string id;
+            std::string cache_key;
+            std::string path;
+            std::uint64_t offset{};
+            std::size_t length{};
+        };
+
+        void stop() noexcept
+        {
+            {
+                std::lock_guard lock(mutex_);
+                stopping_ = true;
+                prefetch_.clear();
+            }
+            work_.notify_all();
+            for (auto& thread : threads_)
+                if (thread.joinable()) thread.join();
+        }
+
+        std::list<Job>::iterator eligible(std::size_t worker)
+        {
+            return std::find_if(foreground_.begin(), foreground_.end(),
+                [worker](const Job& job) { return !(job.excluded & (1U << worker)); });
+        }
+
+        void run(std::size_t worker)
+        {
+            for (;;) {
+                std::list<Job> job;
+                std::list<Prefetch> ahead;
+                {
+                    std::unique_lock lock(mutex_);
+                    work_.wait(lock, [&] {
+                        return stopping_ || eligible(worker) != foreground_.end() ||
+                            (foreground_.empty() && !prefetch_.empty() &&
+                             running_prefetches_ < max_running_prefetches);
+                    });
+                    if (stopping_) return;
+                    const auto next = eligible(worker);
+                    if (next != foreground_.end()) {
+                        job.splice(job.end(), foreground_, next);
+                    } else {
+                        ahead.splice(ahead.end(), prefetch_, prefetch_.begin());
+                        ++running_prefetches_;
+                    }
+                }
+                if (!job.empty()) run_foreground(worker, job);
+                else run_prefetch(worker, ahead.front());
+            }
+        }
+
+        void run_foreground(std::size_t worker, std::list<Job>& job) noexcept
+        {
+            auto& item = job.front();
+            auto& request = *item.request;
+            auto& segment = request.segments[item.segment];
+            // The second try reopens on a fresh session, which covers an idle
+            // disconnect without involving another worker. A cache waiter can
+            // inherit another worker's failed future; that must not invalidate
+            // this worker's healthy handle or mark this worker as failed.
+            bool worker_failed = false;
+            for (int attempt = 0; attempt < 2 && !segment.done; ++attempt) {
+                bool attempted_network = false;
+                try {
+                    fetch_segment(worker, request, segment, attempted_network);
+                } catch (const std::exception& error) {
+                    if (!attempted_network) break;
+                    worker_failed = true;
+                    try {
+                        trace_callback((std::string("ReadWorker[") + std::to_string(worker) +
+                            "] failed offset=" + std::to_string(segment.block_offset) + " " + error.what()).c_str());
+                    } catch (...) {}
+                    discard_handle(worker, request.context);
+                } catch (...) {
+                    if (!attempted_network) break;
+                    worker_failed = true;
+                    discard_handle(worker, request.context);
+                }
+            }
+            std::lock_guard lock(mutex_);
+            if (!segment.done) {
+                if (worker_failed) item.excluded |= 1U << worker;
+                if (item.excluded != (1U << read_worker_count) - 1U) {
+                    foreground_.splice(foreground_.begin(), job);
+                    work_.notify_all();
+                    return;
+                }
+            }
+            const auto entry = pending_.find(&request);
+            if (--entry->second == 0) finished_.notify_all();
+        }
+
+        void discard_handle(std::size_t worker, OpenContext* context) noexcept
+        {
+            auto& handle = context->read_handles[worker];
+            try {
+                if (handle && clients_[worker]->handle_is_current(handle))
+                    clients_[worker]->close(handle);
+            } catch (...) {}
+            handle = 0;
+        }
+
+        void fetch_segment(std::size_t worker, Request& request, Segment& segment,
+                           bool& attempted_network)
+        {
+            auto* context = request.context;
+            const auto copy = [&](const std::vector<std::uint8_t>& block) {
+                const auto usable = block.size() > segment.in_block ? block.size() - segment.in_block : 0;
+                segment.copied = std::min(segment.count, usable);
+                if (segment.copied)
+                    std::memcpy(request.output + segment.destination, block.data() + segment.in_block, segment.copied);
+                segment.done = true;
+            };
+            try {
+                const auto block = cache_.get(request.cache_key, segment.block_offset,
+                    [&](const std::string&, std::uint64_t fetch_offset, std::size_t block_length) {
+                        attempted_network = true;
+                        auto& client = *clients_[worker];
+                        auto& handle = context->read_handles[worker];
+                        if (!handle || !client.handle_is_current(handle)) {
+                            handle = client.open({context->path, savlink::fsproto::AccessMode::read,
+                                savlink::fsproto::CreateMode::open_existing});
+                            context->read_generations[worker] = client.session_generation();
+                        }
+                        const auto length = static_cast<std::uint32_t>(
+                            std::min<std::uint64_t>(block_length, request.file_size - fetch_offset));
+                        trace_fetch(worker, "begin", fetch_offset, length);
+                        auto bytes = client.read(handle, fetch_offset, length);
+                        trace_fetch(worker, "end", fetch_offset, length);
+                        if (bytes.size() != length) throw ShortBlock{std::move(bytes)};
+                        return std::make_shared<std::vector<std::uint8_t>>(std::move(bytes));
+                    });
+                copy(*block);
+            } catch (const ShortBlock& short_block) {
+                copy(short_block.bytes);
+            }
+        }
+
+        static void trace_fetch(std::size_t worker, const char* phase,
+                                std::uint64_t offset, std::size_t length)
+        {
+            if (!GetEnvironmentVariableW(L"SAVLINK_DEBUG", nullptr, 0)) return;
+            const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            trace_callback((std::string("ReadWorker[") + std::to_string(worker) + "] " + phase +
+                " offset=" + std::to_string(offset) + " length=" + std::to_string(length) +
+                " us=" + std::to_string(now)).c_str());
+        }
+
+        // Prefetch opens its own short-lived handle so it never refers to an OpenContext.
+        void run_prefetch(std::size_t worker, const Prefetch& ahead) noexcept
+        {
+            try {
+                (void)cache_.get(ahead.cache_key, ahead.offset,
+                    [&](const std::string&, std::uint64_t fetch_offset, std::size_t) {
+                        auto& client = *clients_[worker];
+                        const auto handle = client.open({ahead.path, savlink::fsproto::AccessMode::read,
+                            savlink::fsproto::CreateMode::open_existing});
+                        std::vector<std::uint8_t> bytes;
+                        try {
+                            trace_fetch(worker, "begin", fetch_offset, ahead.length);
+                            bytes = client.read(handle, fetch_offset, static_cast<std::uint32_t>(ahead.length));
+                            trace_fetch(worker, "end", fetch_offset, ahead.length);
+                        } catch (...) {
+                            try { client.close(handle); } catch (...) {}
+                            throw;
+                        }
+                        try { client.close(handle); } catch (...) {}
+                        if (bytes.size() != ahead.length) throw std::runtime_error("Short prefetch");
+                        return std::make_shared<std::vector<std::uint8_t>>(std::move(bytes));
+                    });
+            } catch (const std::exception& error) {
+                try {
+                    trace_callback((std::string("ReadWorker[") + std::to_string(worker) +
+                        "] prefetch failed offset=" + std::to_string(ahead.offset) + " " + error.what()).c_str());
+                } catch (...) {}
+            } catch (...) {}
+            std::lock_guard lock(mutex_);
+            --running_prefetches_;
+            prefetch_ids_.erase(ahead.id);
+            work_.notify_all();
+        }
+
+        Clients& clients_;
+        savlink::cache::BoundedBlockCache& cache_;
+        std::mutex mutex_;
+        std::condition_variable work_;
+        std::condition_variable finished_;
+        std::list<Job> foreground_;
+        std::list<Prefetch> prefetch_;
+        std::unordered_set<std::string> prefetch_ids_;
+        std::unordered_map<const Request*, std::size_t> pending_;
+        std::size_t running_prefetches_{};
+        bool stopping_{};
+        std::array<std::thread, read_worker_count> threads_;
+    };
+
     struct MountState
     {
         explicit MountState(const char* host, std::uint16_t port, bool writable_mount)
@@ -87,6 +399,9 @@ namespace
         std::unordered_map<std::string, std::pair<std::chrono::steady_clock::time_point, std::optional<savlink::fsproto::Metadata>>> metadata_cache;
         std::unordered_map<std::string, std::pair<std::chrono::steady_clock::time_point, std::vector<savlink::fsproto::DirectoryEntry>>> listing_cache;
         savlink::cache::BoundedBlockCache block_cache;
+        // Part of every block key: raised after any change made through this mount.
+        std::atomic<std::uint64_t> content_epoch{1};
+        ReadScheduler scheduler{read_clients, block_cache};
 
         static std::string key(const std::string& path)
         {
@@ -165,24 +480,6 @@ namespace
             const auto slash=k.find_last_of('/');
             listing_cache.erase(slash==std::string::npos?std::string{}:k.substr(0,slash));
         }
-    };
-
-    struct OpenContext
-    {
-        std::uint64_t next_read_offset{};
-        std::uint64_t read_ahead_generation{};
-        std::string path;
-        std::uint64_t remote_handle{};
-        std::array<std::uint64_t, 4> read_handles{};
-        std::array<std::uint64_t, 4> read_generations{};
-        std::uint64_t size{};
-        std::uint64_t session_generation{};
-        PVOID dir_buffer{};
-        bool directory{};
-        bool writable{};
-        std::mutex read_mutex;
-        std::uint64_t read_ahead_offset{};
-        std::vector<std::uint8_t> read_ahead;
     };
 
     std::string utf8(PWSTR value)
@@ -355,6 +652,13 @@ namespace
         }
     }
 
+    // Bumps on scope exit so that a partly applied, failed change also counts.
+    struct ContentChange
+    {
+        MountState* mount;
+        ~ContentChange() { ++mount->content_epoch; }
+    };
+
     // Reopens (never truncates) a file whose connection was replaced.
     void refresh_handle(MountState* mount, OpenContext* context)
     {
@@ -387,6 +691,7 @@ namespace
                 return STATUS_NOT_A_DIRECTORY;
 
             context->size = metadata.size;
+            context->modified_unix_ns = metadata.modified_unix_ns;
             context->writable = (granted_access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
             if (!context->directory)
             {
@@ -417,6 +722,7 @@ namespace
         try
         {
             if (!state(fs)->writable) return STATUS_MEDIA_WRITE_PROTECTED;
+            const ContentChange change{state(fs)};
             auto context = std::make_unique<OpenContext>();
             context->path = utf8(file_name);
             if ((file_attributes & FILE_ATTRIBUTE_DIRECTORY) || (create_options & 0x00000001U))
@@ -451,6 +757,7 @@ namespace
     {
         auto* context = static_cast<OpenContext*>(file_context);
         if (!context || !state(fs)->writable || !(flags & FspCleanupDelete)) return;
+        const ContentChange change{state(fs)};
         try { state(fs)->io_client.remove(context->path, false); state(fs)->invalidate(); }
         catch (...) {}
     }
@@ -477,6 +784,39 @@ namespace
         }
     }
 
+    // Last resort on the calling thread, used when no worker could fetch a block.
+    void read_sequentially(MountState* mount, OpenContext* context,
+                           ReadScheduler::Request& request, ReadScheduler::Segment& segment)
+    {
+        auto& client = mount->io_client;
+        for (int attempt = 0;; ++attempt) {
+            try {
+                refresh_handle(mount, context);
+                const auto bytes = client.read(context->remote_handle,
+                    segment.block_offset + segment.in_block, static_cast<std::uint32_t>(segment.count));
+                segment.copied = std::min(segment.count, bytes.size());
+                if (segment.copied)
+                    std::memcpy(request.output + segment.destination, bytes.data(), segment.copied);
+                segment.done = true;
+                return;
+            } catch (const std::exception& error) {
+                if (attempt != 0 || context->writable || !is_stale_handle_error(error.what())) throw;
+                context->remote_handle = 0;
+            }
+        }
+    }
+
+    void schedule_read_ahead(MountState* mount, const OpenContext& context,
+                             const ReadScheduler::Request& request)
+    {
+        const auto block_size = static_cast<std::uint64_t>(request.block_size);
+        auto offset = request.segments.back().block_offset + block_size;
+        for (std::size_t i = 0; i < prefetch_depth && offset < context.size; ++i, offset += block_size) {
+            const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(block_size, context.size - offset));
+            mount->scheduler.prefetch(request.cache_key, context.path, offset, length);
+        }
+    }
+
     NTSTATUS read_remote(FSP_FILE_SYSTEM* fs, PVOID file_context, PVOID buffer,
         UINT64 offset, ULONG length, PULONG transferred)
     {
@@ -491,113 +831,46 @@ namespace
             // The file size was captured by OPEN/WRITE. Do not issue a separate STAT RPC
             // for every READ: that doubles round trips and can stall Explorer/media reads.
             if (offset >= context->size) return STATUS_END_OF_FILE;
+            const auto bounded_length = static_cast<std::size_t>(
+                std::min<std::uint64_t>(length, context->size - offset));
 
-            // WinFsp commonly asks for a full cache-sized block (for example 4096 bytes)
-            // even when fewer bytes remain in the remote file. READ must stop at EOF.
-            const auto available = context->size - offset;
-            // WinFsp may request many MiB in one callback. The protocol limit applies
-            // to each remote slice, not to the complete Windows read. The cache loop
-            // below fills the caller's buffer across as many slices as necessary.
-            const auto bounded_length = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(length, available));
-            if (bounded_length == 0) return STATUS_END_OF_FILE;
-
-            auto& client = state(fs)->io_client;
-            std::vector<std::uint8_t> bytes;
-            refresh_handle(state(fs), context);
-            for (int attempt = 0; attempt < 2; ++attempt)
-            {
-                if (!context->writable &&
-                    (!context->remote_handle || context->session_generation != client.session_generation()))
-                {
-                    context->remote_handle = client.open({
-                        context->path,
-                        savlink::fsproto::AccessMode::read,
-                        savlink::fsproto::CreateMode::open_existing});
-                    context->session_generation = client.session_generation();
-                }
-
-                try
-                {
-                    bytes.clear();
-                    bytes.reserve(bounded_length);
-                    const auto cache_block_size = state(fs)->block_cache.block_size();
-                    std::uint64_t current_offset = offset;
-                    std::uint32_t remaining = bounded_length;
-                    while (remaining != 0) {
-                        const auto block_offset = (current_offset / cache_block_size) * cache_block_size;
-                        const auto worker_index = static_cast<std::size_t>((block_offset / cache_block_size) % 4U);
-                        auto* mount = state(fs);
-                        const auto block = mount->block_cache.get(
-                            context->path, block_offset,
-                            [&](const std::string&, std::uint64_t fetch_offset, std::size_t block_length) {
-                                auto& worker = *mount->read_clients[worker_index];
-                                auto& worker_handle = context->read_handles[worker_index];
-                                auto& worker_generation = context->read_generations[worker_index];
-                                if (!worker_handle || !worker.handle_is_current(worker_handle)) {
-                                    worker_handle = worker.open({context->path,
-                                        savlink::fsproto::AccessMode::read,
-                                        savlink::fsproto::CreateMode::open_existing});
-                                    worker_generation = worker.session_generation();
-                                }
-                                const auto available_block = context->size > fetch_offset
-                                    ? context->size - fetch_offset : 0;
-                                const auto fetch_length = static_cast<std::uint32_t>(
-                                    std::min<std::uint64_t>(block_length, available_block));
-                                if (fetch_length == 0) return std::make_shared<std::vector<std::uint8_t>>();
-                                trace_callback((std::string("ReadWorker[") + std::to_string(worker_index) + "] gen=" +
-                                    std::to_string(worker_generation) + " offset=" + std::to_string(fetch_offset) +
-                                    " length=" + std::to_string(fetch_length)).c_str());
-                                return std::make_shared<std::vector<std::uint8_t>>(
-                                    worker.read(worker_handle, fetch_offset, fetch_length));
-                            });
-                        const auto buffer_offset = static_cast<std::size_t>(current_offset - block_offset);
-                        if (!block || buffer_offset >= block->size()) return STATUS_END_OF_FILE;
-                        const auto copy_length = std::min<std::size_t>(
-                            remaining, block->size() - buffer_offset);
-                        bytes.insert(bytes.end(),
-                            block->begin() + static_cast<std::ptrdiff_t>(buffer_offset),
-                            block->begin() + static_cast<std::ptrdiff_t>(buffer_offset + copy_length));
-                        current_offset += copy_length;
-                        remaining -= static_cast<std::uint32_t>(copy_length);
-                    }
-                    context->next_read_offset = offset + bytes.size();
-                    const auto next_offset = ((offset / cache_block_size) + 1) * cache_block_size;
-                    if (next_offset < context->size) {
-                        auto* mount = state(fs);
-                        const auto path = context->path;
-                        state(fs)->block_cache.prefetch(path, next_offset,
-                            [mount, path](const std::string&, std::uint64_t prefetch_offset, std::size_t prefetch_length) {
-                                const auto handle = mount->io_client.open({path,
-                                    savlink::fsproto::AccessMode::read,
-                                    savlink::fsproto::CreateMode::open_existing});
-                                try {
-                                    auto bytes = mount->io_client.read(handle, prefetch_offset,
-                                        static_cast<std::uint32_t>(prefetch_length));
-                                    mount->io_client.close(handle);
-                                    return std::make_shared<std::vector<std::uint8_t>>(std::move(bytes));
-                                } catch (...) {
-                                    try { mount->io_client.close(handle); } catch (...) {}
-                                    throw;
-                                }
-                            });
-                    }
-                    break;
-                }
-                catch (const std::exception& read_error)
-                {
-                    if (attempt == 0 && !context->writable && is_stale_handle_error(read_error.what()))
-                    {
-                        context->remote_handle = 0;
-                        continue;
-                    }
-                    throw;
-                }
+            auto* mount = state(fs);
+            ReadScheduler::Request request;
+            request.context = context;
+            request.file_size = context->size;
+            request.block_size = mount->block_cache.block_size();
+            request.output = static_cast<std::uint8_t*>(buffer);
+            request.cache_key = MountState::key(context->path) + '\n' +
+                std::to_string(mount->content_epoch.load()) + ':' + std::to_string(context->size) + ':' +
+                std::to_string(context->modified_unix_ns);
+            for (std::size_t planned = 0; planned < bounded_length;) {
+                const std::uint64_t position = offset + planned;
+                ReadScheduler::Segment segment;
+                segment.in_block = static_cast<std::size_t>(position % request.block_size);
+                segment.block_offset = position - segment.in_block;
+                segment.count = std::min(bounded_length - planned, request.block_size - segment.in_block);
+                segment.destination = planned;
+                planned += segment.count;
+                request.segments.push_back(segment);
             }
 
-            if (bytes.empty()) return STATUS_END_OF_FILE;
-            std::memcpy(buffer, bytes.data(), bytes.size());
-            *transferred = static_cast<ULONG>(bytes.size());
+            const bool sequential = offset <= context->next_read_offset + request.block_size &&
+                context->next_read_offset <= offset + request.block_size;
+            mount->scheduler.execute(request);
+
+            std::size_t total = 0;
+            for (auto& segment : request.segments) {
+                if (!segment.done) read_sequentially(mount, context, request, segment);
+                total += segment.copied;
+                if (segment.copied < segment.count) break;
+            }
+            if (total == 0) return STATUS_END_OF_FILE;
+            context->next_read_offset = offset + total;
+            *transferred = static_cast<ULONG>(total);
+            // Read-ahead is optional: failing to queue it must not fail this read.
+            if (sequential) {
+                try { schedule_read_ahead(mount, *context, request); } catch (...) {}
+            }
             return STATUS_SUCCESS;
         }
         catch (const std::exception& error)
@@ -613,6 +886,7 @@ namespace
         try
         {
             if (!state(fs)->writable) return STATUS_MEDIA_WRITE_PROTECTED;
+            const ContentChange change{state(fs)};
             auto* context = static_cast<OpenContext*>(file_context);
             if (!context || context->directory) return STATUS_FILE_IS_A_DIRECTORY;
             if (context->remote_handle &&
@@ -638,6 +912,7 @@ namespace
         try
         {
             if (!state(fs)->writable) return STATUS_MEDIA_WRITE_PROTECTED;
+            const ContentChange change{state(fs)};
             auto* context = static_cast<OpenContext*>(file_context);
             if (!context || context->directory) return STATUS_FILE_IS_A_DIRECTORY;
             *transferred = 0;
@@ -752,6 +1027,7 @@ namespace
         try
         {
             if (!state(fs)->writable) return STATUS_MEDIA_WRITE_PROTECTED;
+            const ContentChange change{state(fs)};
             auto* context = static_cast<OpenContext*>(file_context);
             if (!context || context->directory) return STATUS_FILE_IS_A_DIRECTORY;
             const auto current = state(fs)->stat_fresh(context->path).size;
@@ -802,9 +1078,11 @@ namespace
         try
         {
             if (!state(fs)->writable) return STATUS_MEDIA_WRITE_PROTECTED;
+            const ContentChange change{state(fs)};
             auto* context = static_cast<OpenContext*>(file_context);
             if (!context) return STATUS_INVALID_PARAMETER;
             const auto destination = utf8(new_file_name);
+            std::lock_guard path_lock(context->read_mutex);
             state(fs)->io_client.rename(context->path, destination, replace_if_exists != FALSE);
             context->path = destination;
             state(fs)->invalidate();

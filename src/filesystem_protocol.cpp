@@ -139,25 +139,25 @@ namespace savlink::fsproto
     std::vector<std::uint8_t> encode_read(const ReadRequest& p)
     {
         valid_handle(p.handle);
-        if (p.length > max_io_chunk) throw std::length_error("READ chunk exceeds 1 MiB");
+        if (p.length > max_read_chunk) throw std::length_error("READ chunk exceeds 4 MiB");
         Writer w; w.u64(p.handle); w.u64(p.offset); w.u32(p.length); return w.data;
     }
     ReadRequest decode_read(const std::vector<std::uint8_t>& b)
     {
         Reader r(b); ReadRequest p{r.u64(),r.u64(),r.u32()}; r.done();
-        valid_handle(p.handle); if(p.length>max_io_chunk) throw std::length_error("READ chunk exceeds 1 MiB"); return p;
+        valid_handle(p.handle); if(p.length>max_read_chunk) throw std::length_error("READ chunk exceeds 4 MiB"); return p;
     }
     std::vector<std::uint8_t> encode_write(const WriteRequest& p)
     {
         valid_handle(p.handle);
-        if (p.bytes.size() > max_io_chunk) throw std::length_error("WRITE chunk exceeds 1 MiB");
+        if (p.bytes.size() > max_write_chunk) throw std::length_error("WRITE chunk exceeds 1 MiB");
         Writer w; w.u64(p.handle); w.u64(p.offset); w.u32(static_cast<std::uint32_t>(p.bytes.size()));
         w.raw(p.bytes); w.finish(); return w.data;
     }
     WriteRequest decode_write(const std::vector<std::uint8_t>& b)
     {
         Reader r(b); WriteRequest p; p.handle=r.u64(); p.offset=r.u64(); const auto n=r.u32();
-        if(n>max_io_chunk) throw std::length_error("WRITE chunk exceeds 1 MiB");
+        if(n>max_write_chunk) throw std::length_error("WRITE chunk exceeds 1 MiB");
         p.bytes=r.raw(n); r.done(); valid_handle(p.handle); return p;
     }
     std::vector<std::uint8_t> encode_rename(const RenameRequest& p)

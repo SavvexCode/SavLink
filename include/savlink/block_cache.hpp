@@ -51,7 +51,9 @@ public:
     void set_mode(Mode mode) {
         std::lock_guard lock(mutex_);
         mode_ = mode;
-        block_size_ = mode == Mode::gaming ? 1024U * 1024U : 512U * 1024U;
+        // Gaming reads use the largest safe single-frame transfer supported by v1.
+        // Normal mode keeps its existing 512 KiB block size.
+        block_size_ = mode == Mode::gaming ? 4U * 1024U * 1024U : 512U * 1024U;
         max_bytes_ = mode == Mode::gaming ? 512ULL * 1024U * 1024U : 64ULL * 1024U * 1024U;
         clear_locked();
     }

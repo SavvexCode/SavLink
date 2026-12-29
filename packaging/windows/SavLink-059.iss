@@ -1,8 +1,7 @@
-#define RecoveryRoot "..\..\dist\windows\test-059"
-[Setup]
+﻿[Setup]
 AppId={{8B1F2F64-0F31-4C63-9A2C-5C7D3B4B0A51}
-AppName=SavLink (Ethernet Test Build)
-AppVersion=0.5.9-ethernet-test
+AppName=SavLink (Gaming Performance Test Build)
+AppVersion=0.5.10-gaming-performance
 AppPublisher=SavLink
 AppMutex=SavLink.Desktop.Instance
 SetupMutex=SavLink.Setup
@@ -10,8 +9,8 @@ DefaultDirName={localappdata}\Programs\SavLink-Ethernet-Test
 DefaultGroupName=SavLink
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-OutputDir=..\..\dist\windows\test-059
-OutputBaseFilename=SavLink-Windows-Setup-0.5.9-Ethernet-Test
+OutputDir=..\..\dist\windows\test-0510
+OutputBaseFilename=SavLink-Windows-Setup-0.5.10-Gaming-Performance
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -25,9 +24,9 @@ RestartApplications=no
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 
 [Files]
-Source: "..\..\dist\windows\test-059\payload\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\..\dist\windows\test-059\README-INSTALL.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\dist\windows\test-059\payload\Install-SavLinkPrerequisites.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\windows\test-0510\payload\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\..\dist\windows\test-0510\README-INSTALL.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\windows\test-0510\payload\Install-SavLinkPrerequisites.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "SavLink-EthernetFallback.ps1"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "Install-SavLinkPrerequisites.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "prerequisites\winfsp-2.2.26323.msi"; DestDir: "{tmp}"; Flags: dontcopy
@@ -84,6 +83,3 @@ begin
       MsgBox('SavLink could not safely remove its Ethernet recovery helper. The recovery task and journal were retained to protect network connectivity.', mbInformation, MB_OK);
   end;
 end;
-
-
-

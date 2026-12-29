@@ -32,6 +32,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
@@ -61,6 +62,63 @@ namespace
     constexpr DWORD io_timeout_ms = 20000;
     constexpr std::string_view exporter_label = "EXPERIMENTAL-SAVLINK-SESSION-AUTH-v1";
 
+    // Small, best-effort diagnostic log for installed two-PC testing. It records
+    // transport state only; never credentials, private keys, or file contents.
+    void diagnostic_log(const std::string& message) noexcept
+    {
+        static std::mutex log_mutex;
+        try
+        {
+            std::lock_guard lock(log_mutex);
+            HANDLE cross_process_mutex = CreateMutexW(nullptr, FALSE, L"Local\\SavLink.ConnectionLog.Lock");
+            if (cross_process_mutex)
+            {
+                const DWORD wait_result = WaitForSingleObject(cross_process_mutex, INFINITE);
+                if (wait_result != WAIT_OBJECT_0 && wait_result != WAIT_ABANDONED)
+                {
+                    CloseHandle(cross_process_mutex);
+                    cross_process_mutex = nullptr;
+                }
+            }
+            struct CrossProcessLogLock
+            {
+                HANDLE value;
+                ~CrossProcessLogLock() { if (value) { ReleaseMutex(value); CloseHandle(value); } }
+            } cross_process_lock{cross_process_mutex};
+            std::filesystem::path log_directory;
+            if (const wchar_t* home = _wgetenv(L"SAVLINK_HOME"))
+                log_directory = std::filesystem::path(home).parent_path() / L"Logs";
+            else if (const wchar_t* local = _wgetenv(L"LOCALAPPDATA"))
+                log_directory = std::filesystem::path(local) / L"SavLink" / L"Logs";
+            else
+                log_directory = std::filesystem::current_path() / L".savlink" / L"Logs";
+
+            std::filesystem::create_directories(log_directory);
+            const auto log_path = log_directory / L"connection.log";
+            std::error_code size_error;
+            if (std::filesystem::file_size(log_path, size_error) > 5U * 1024U * 1024U && !size_error)
+            {
+                const auto previous = log_directory / L"connection.log.1";
+                std::error_code ignored;
+                std::filesystem::remove(previous, ignored);
+                std::filesystem::rename(log_path, previous, ignored);
+            }
+
+            SYSTEMTIME now{};
+            GetLocalTime(&now);
+            char timestamp[40]{};
+            std::snprintf(timestamp, sizeof(timestamp),
+                "%04u-%02u-%02u %02u:%02u:%02u.%03u",
+                now.wYear, now.wMonth, now.wDay, now.wHour,
+                now.wMinute, now.wSecond, now.wMilliseconds);
+            std::ofstream output(log_path, std::ios::binary | std::ios::app);
+            if (output)
+                output << timestamp << " [pid=" << GetCurrentProcessId() << "] "
+                       << message << "\r\n";
+        }
+        catch (...) { /* Diagnostics must never interrupt networking. */ }
+    }
+
     void check_status(SECURITY_STATUS status, const char* what)
     {
         if (status != SEC_E_OK)
@@ -86,7 +144,7 @@ namespace
         SocketHandle(SocketHandle&& o) noexcept : s_(o.s_) { o.s_ = invalid_socket; }
         SocketHandle& operator=(SocketHandle&& o) noexcept { if (this != &o) { if (s_ != invalid_socket) closesocket(s_); s_=o.s_; o.s_=invalid_socket; } return *this; }
         Socket get() const { return s_; }
-    private: Socket s_;
+    private: Socket s_{invalid_socket};
     };
 
     void set_timeouts(Socket s)
@@ -253,12 +311,14 @@ namespace
             {
                 char status_hex[16]{};
                 std::snprintf(status_hex, sizeof(status_hex), "0x%08lx", static_cast<unsigned long>(status));
-                if (std::getenv("SAVLINK_DEBUG")) std::cerr << "[TLS-DIAG] role=" << (server ? "server" : "client")
-                          << " round=" << (round + 1)
-                          << " input_bytes=" << (first ? 0 : incoming.size())
-                          << " status=" << status_hex
-                          << " output_token_bytes=" << out_buffer.cbBuffer
-                          << " context_valid=" << (context.valid() ? "yes" : "no") << "\n";
+                const std::string handshake_event = std::string("[TLS-DIAG] role=") +
+                    (server ? "server" : "client") + " round=" + std::to_string(round + 1) +
+                    " input_bytes=" + std::to_string(first ? 0 : incoming.size()) +
+                    " status=" + status_hex + " output_token_bytes=" +
+                    std::to_string(out_buffer.cbBuffer) + " context_valid=" +
+                    (context.valid() ? "yes" : "no");
+                diagnostic_log(handshake_event);
+                if (std::getenv("SAVLINK_DEBUG")) std::cerr << handshake_event << "\n";
             }
             if (!context.valid() && (status == SEC_I_CONTINUE_NEEDED || status == SEC_E_OK || status == SEC_E_INCOMPLETE_MESSAGE))
                 context.mark();
@@ -298,8 +358,11 @@ namespace
                         "; WSAGetLastError=" + std::to_string(socket_error) +
                         "; buffered_input=" + std::to_string(incoming.size()));
                 }
-                if (std::getenv("SAVLINK_DEBUG")) std::cerr << "[TLS-DIAG] role=" << (server ? "server" : "client")
-                          << " recv_after_round=" << (round + 1) << " bytes=" << n << "\n";
+                const std::string receive_event = std::string("[TLS-DIAG] role=") +
+                    (server ? "server" : "client") + " recv_after_round=" +
+                    std::to_string(round + 1) + " bytes=" + std::to_string(n);
+                diagnostic_log(receive_event);
+                if (std::getenv("SAVLINK_DEBUG")) std::cerr << receive_event << "\n";
                 incoming.insert(incoming.end(), chunk.begin(), chunk.begin() + n);
                 first = false;
             }
@@ -873,14 +936,6 @@ namespace
     }
     SocketHandle connect_loopback_or_host(const char* host, std::uint16_t port)
     {
-        static std::mutex cooldown_mutex;
-        static std::chrono::steady_clock::time_point last_failure{};
-        {
-            std::lock_guard lock(cooldown_mutex);
-            if(last_failure.time_since_epoch().count()!=0 &&
-               std::chrono::steady_clock::now()-last_failure<std::chrono::seconds(5))
-                throw std::runtime_error("Secure peer connection recently failed; retry deferred for 5 seconds");
-        }
         addrinfo hints{}; hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM; hints.ai_protocol = IPPROTO_TCP;
         addrinfo* list = nullptr;
         const auto service = std::to_string(port);
@@ -910,8 +965,6 @@ namespace
         }
         freeaddrinfo(list);
         if(!connected) {
-            std::lock_guard lock(cooldown_mutex);
-            last_failure=std::chrono::steady_clock::now();
             throw std::runtime_error("Could not connect to secure listener within 3 seconds");
         }
         set_timeouts(result.get());
@@ -937,7 +990,10 @@ namespace savlink::secure
         std::unique_ptr<TlsStream> tls;
         std::mutex mutex;
         std::uint64_t next_request_id{1};
-        std::uint64_t session_generation{0};
+        // Readable without the mutex, so status checks never wait for a request in flight.
+        std::atomic<std::uint64_t> session_generation{0};
+        std::atomic<std::uint64_t> live_generation{0};   // 0 while disconnected
+        std::chrono::steady_clock::time_point last_connect_failure{};
         bool closed{};
 
         Impl(const char* target_host, std::uint16_t target_port)
@@ -946,8 +1002,26 @@ namespace savlink::secure
             connect_session();
         }
 
+        // Unique across all clients and reconnects in this process, so a file handle
+        // can only ever match the session that issued it.
+        static std::uint64_t next_generation() noexcept
+        {
+            static std::atomic<std::uint32_t> sequence{0};
+            std::uint32_t value = ++sequence;
+            while (value == 0) value = ++sequence;
+            return value;
+        }
+
         void reset_session() noexcept
         {
+            const auto previous_generation = live_generation.exchange(0);
+            if (previous_generation != 0)
+            {
+                try {
+                    diagnostic_log("client session reset peer=" + host + ":" + std::to_string(port) +
+                        " generation=" + std::to_string(previous_generation));
+                } catch (...) {}
+            }
             tls.reset();
             context.reset();
             credentials.reset();
@@ -957,18 +1031,56 @@ namespace savlink::secure
         void connect_session()
         {
             reset_session();
-            auto conn = connect_loopback_or_host(host.c_str(), port);
+            diagnostic_log("client connect attempt peer=" + host + ":" + std::to_string(port));
+            if (last_connect_failure.time_since_epoch().count() != 0 &&
+                std::chrono::steady_clock::now() - last_connect_failure < std::chrono::seconds(5))
+            {
+                diagnostic_log("client connect deferred by per-client 5-second cooldown peer=" +
+                    host + ":" + std::to_string(port));
+                throw std::runtime_error("Secure peer connection recently failed; retry deferred for 5 seconds");
+            }
+            SocketHandle conn;
+            try { conn = connect_loopback_or_host(host.c_str(), port); }
+            catch (const std::exception& error) {
+                last_connect_failure = std::chrono::steady_clock::now();
+                diagnostic_log("TCP connect failed peer=" + host + ":" + std::to_string(port) +
+                    " reason=" + error.what());
+                throw;
+            }
+            catch (...) {
+                last_connect_failure = std::chrono::steady_clock::now();
+                diagnostic_log("TCP connect failed with an unknown exception peer=" +
+                    host + ":" + std::to_string(port));
+                throw;
+            }
+            diagnostic_log("TCP connected peer=" + host + ":" + std::to_string(port));
             auto creds = std::make_unique<Credentials>(false, nullptr);
             auto ctx = std::make_unique<SecurityContext>();
-            tls_handshake(conn.get(), false, *creds, *ctx);
+            try { tls_handshake(conn.get(), false, *creds, *ctx); }
+            catch (const std::exception& error) {
+                diagnostic_log("TLS 1.3 handshake failed peer=" + host + ":" + std::to_string(port) +
+                    " reason=" + error.what());
+                throw;
+            }
+            diagnostic_log("TLS 1.3 handshake completed peer=" + host + ":" + std::to_string(port));
             auto stream = std::make_unique<TlsStream>(conn.get(), ctx->get());
-            authenticate(*stream, ctx->get(), false);
+            try { authenticate(*stream, ctx->get(), false); }
+            catch (const std::exception& error) {
+                diagnostic_log("peer authentication failed peer=" + host + ":" + std::to_string(port) +
+                    " reason=" + error.what());
+                throw;
+            }
+            diagnostic_log("peer authentication succeeded peer=" + host + ":" + std::to_string(port));
             connection = std::move(conn);
             credentials = std::move(creds);
             context = std::move(ctx);
             tls = std::move(stream);
             next_request_id = 1;
-            ++session_generation;
+            const auto generation = next_generation();
+            session_generation = generation;
+            live_generation = generation;
+            diagnostic_log("authenticated session established peer=" + host + ":" +
+                std::to_string(port) + " generation=" + std::to_string(generation));
         }
 
         savlink::protocol::Frame call(savlink::protocol::Opcode opcode,
@@ -1009,12 +1121,27 @@ namespace savlink::secure
                 }
                 catch (const RemoteError&)
                 {
+                    diagnostic_log("remote peer rejected filesystem request opcode=" +
+                        std::to_string(static_cast<unsigned int>(opcode)) +
+                        " generation=" + std::to_string(session_generation.load()));
                     throw;
+                }
+                catch (const std::exception& error)
+                {
+                    diagnostic_log("transport request failed opcode=" +
+                        std::to_string(static_cast<unsigned int>(opcode)) +
+                        " generation=" + std::to_string(session_generation.load()) +
+                        " reason=" + error.what());
+                    // Transport or TLS stream failed; drop the broken session so subsequent
+                    // operations can re-establish a clean TLS 1.3 connection.
+                    reset_session();
+                    if (!allow_reconnect_retry || attempt != 0)
+                        throw;
                 }
                 catch (...)
                 {
-                    // Transport or TLS stream failed; drop the broken session so subsequent
-                    // operations can re-establish a clean TLS 1.3 connection.
+                    diagnostic_log("transport request failed with an unknown exception opcode=" +
+                        std::to_string(static_cast<unsigned int>(opcode)));
                     reset_session();
                     if (!allow_reconnect_retry || attempt != 0)
                         throw;
@@ -1164,14 +1291,15 @@ namespace savlink::secure
 
     bool RemoteFilesystemClient::handle_is_current(std::uint64_t handle) const noexcept
     {
-        std::lock_guard lock(impl_->mutex);
-        return handle && impl_->tls && (handle >> 32) == impl_->session_generation;
+        const auto live_generation = impl_->live_generation.load();
+        // Generation zero is reserved for the disconnected state and is never
+        // issued to a valid remote handle.
+        return handle != 0 && live_generation != 0 && (handle >> 32) == live_generation;
     }
 
     std::uint64_t RemoteFilesystemClient::session_generation() const noexcept
     {
-        std::lock_guard lock(impl_->mutex);
-        return impl_->session_generation;
+        return impl_->session_generation.load();
     }
 }
 
@@ -1240,6 +1368,9 @@ namespace savlink::secure
         std::cout << (allow_write ? "Owner enabled read/write access.\n" : "Owner enabled read-only access.\n");
         std::cout << "Approved share: " << validated_share.root().string() << "\n";
         std::cout << "Accepting up to 16 concurrent authenticated client sessions. Press Ctrl+C to stop.\n";
+        diagnostic_log(std::string("share listener started port=") + std::to_string(port) +
+            " scope=" + (allow_lan ? "LAN" : "loopback") +
+            " access=" + (allow_write ? "read-write" : "read-only"));
         auto active_clients = std::make_shared<std::atomic<unsigned int>>(0);
         // Create the server certificate and Schannel credentials once per listener.
         // Each client still receives an independent SecurityContext.
@@ -1248,9 +1379,18 @@ namespace savlink::secure
         const auto approved_root = validated_share.root();
         for (;;)
         {
-            const Socket accepted = accept(listener.get(), nullptr, nullptr);
+            sockaddr_in peer_address{};
+            int peer_address_length = sizeof(peer_address);
+            const Socket accepted = accept(listener.get(),
+                reinterpret_cast<sockaddr*>(&peer_address), &peer_address_length);
             if (accepted == invalid_socket)
                 continue;
+            char peer_ip[INET_ADDRSTRLEN]{};
+            inet_ntop(AF_INET, &peer_address.sin_addr, peer_ip, sizeof(peer_ip));
+            const std::string peer_label = std::string(peer_ip[0] ? peer_ip : "unknown") +
+                ":" + std::to_string(ntohs(peer_address.sin_port));
+            diagnostic_log("server accepted TCP peer=" + peer_label +
+                " listener_port=" + std::to_string(port));
             if (active_clients->fetch_add(1) >= 16)
             {
                 active_clients->fetch_sub(1);
@@ -1261,7 +1401,7 @@ namespace savlink::secure
             try
             {
                 SocketHandle connection(accepted);
-                std::thread([connection = std::move(connection), approved_root,
+                std::thread([connection = std::move(connection), approved_root, peer_label,
                              allow_write, active_clients, server_credentials]() mutable
                 {
                     struct ClientCounter
@@ -1284,18 +1424,26 @@ namespace savlink::secure
                                 if (!stop.stop_requested()) shutdown(s, SD_BOTH);
                             });
                             tls_handshake(connection.get(), true, *server_credentials, context);
+                            diagnostic_log("server TLS 1.3 handshake completed peer=" + peer_label);
                             tls = std::make_unique<TlsStream>(connection.get(), context.get());
                             authenticate(*tls, context.get(), true);
+                            diagnostic_log("server peer authentication succeeded peer=" + peer_label);
                         }
                         const DWORD idle_timeout = 600000;
                         setsockopt(connection.get(), SOL_SOCKET, SO_RCVTIMEO,
                                    reinterpret_cast<const char*>(&idle_timeout), sizeof(idle_timeout));
                         serve_filesystem(*tls, approved_root, allow_write);
                         send_close_notify(connection.get(), true, *server_credentials, context);
+                        diagnostic_log("server client session closed cleanly");
                     }
                     catch (const std::exception& error)
                     {
+                        diagnostic_log(std::string("server client session failed: ") + error.what());
                         std::cerr << "SavLink client session ended: " << error.what() << "\n";
+                    }
+                    catch (...)
+                    {
+                        diagnostic_log("server client session failed with an unknown exception");
                     }
                 }).detach();
             }

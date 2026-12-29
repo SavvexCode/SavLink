@@ -44,6 +44,17 @@ int main()
                 decoded.flags == original.flags && decoded.payload == original.payload,
                 "frame round trip");
 
+        Frame maximum_read_response;
+        maximum_read_response.opcode = Opcode::response;
+        maximum_read_response.flags = response_flag;
+        maximum_read_response.request_id = 2;
+        maximum_read_response.payload.resize(max_payload_size, 0xA5);
+        const auto maximum_wire = encode_frame(maximum_read_response);
+        const auto maximum_decoded = decode_frame(maximum_wire);
+        require(maximum_decoded.payload.size() == max_payload_size &&
+                maximum_decoded.payload.front() == 0xA5 && maximum_decoded.payload.back() == 0xA5,
+                "maximum 4 MiB READ response frame should round trip");
+
         require_throws([&] { (void)decode_frame(std::span<const std::uint8_t>(wire).first(10)); },
                        "truncated header must fail");
         auto trailing = wire;

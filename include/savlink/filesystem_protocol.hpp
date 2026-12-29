@@ -6,7 +6,10 @@
 
 namespace savlink::fsproto
 {
-    inline constexpr std::uint32_t max_io_chunk = 1024U * 1024U;
+    // A single READ response must fit within protocol::max_payload_size (4 MiB).
+    inline constexpr std::uint32_t max_read_chunk = 4U * 1024U * 1024U;
+    // WRITE retains its existing 1 MiB cap because its request includes framing fields.
+    inline constexpr std::uint32_t max_write_chunk = 1U * 1024U * 1024U;
     inline constexpr std::uint16_t max_path_bytes = 4096;
 
     enum class AccessMode : std::uint8_t { read = 1, write = 2, read_write = 3 };

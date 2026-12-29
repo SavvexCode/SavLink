@@ -551,7 +551,7 @@ private:
             preferences.setValue(QStringLiteral("network/autoListenForPairing"), enabled);
         });
         content->addWidget(autoListen);
-        auto* gamingMode = new QCheckBox(QStringLiteral("Use Gaming mode for new mounts (512 MiB cache, 1 MiB blocks)"));
+        auto* gamingMode = new QCheckBox(QStringLiteral("Use Gaming mode for new mounts (512 MiB cache, 4 MiB blocks)"));
         gamingMode->setChecked(settings.value(QStringLiteral("mount/gamingMode"), false).toBool());
         connect(gamingMode, &QCheckBox::toggled, this, [](bool enabled) {
             QSettings preferences;

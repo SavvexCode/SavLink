@@ -1,11 +1,11 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$build = Join-Path $repo 'build-059'
-$recovery = Join-Path $repo 'dist\windows\test-059'
-$payload = Join-Path $recovery 'payload'
+$build = Join-Path $repo 'build-ethernet-qt1310'
+$staging = Join-Path $repo 'dist\windows\test-0510'
+$payload = Join-Path $staging 'payload'
 $bin = Join-Path $payload 'bin'
-$readmePath = Join-Path $recovery 'README-INSTALL.txt'
-$outFile = Join-Path $recovery 'SavLink-Windows-Setup-0.5.9-Ethernet-Test.exe'
+$readmePath = Join-Path $staging 'README-INSTALL.txt'
+$outFile = Join-Path $staging 'SavLink-Windows-Setup-0.5.10-Gaming-Performance.exe'
 $windeploy = 'C:\Users\user\Qt\6.8.3\mingw_64\bin\windeployqt.exe'
 $isccCandidates = @(
   "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
@@ -18,7 +18,7 @@ $expectedWinFspHash = '36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B3
 
 if (!(Test-Path (Join-Path $build 'savlink-desktop.exe')) -or
     !(Test-Path (Join-Path $build 'savlink-node.exe'))) {
-  throw "Verified recovery build is incomplete: $build"
+  throw "Configured Ethernet diagnostics build is incomplete: $build"
 }
 if (!(Test-Path $windeploy)) { throw "windeployqt not found: $windeploy" }
 if (!$iscc) { throw 'Inno Setup 6 compiler (ISCC.exe) is not installed.' }
@@ -27,46 +27,47 @@ if ((Get-FileHash $winFspMsi -Algorithm SHA256).Hash -ne $expectedWinFspHash) {
   throw 'WinFsp MSI checksum is invalid.'
 }
 
-# Only the dedicated recovery staging directory is cleared.
-if (Test-Path $recovery) { Remove-Item $recovery -Recurse -Force }
+# Always package freshly compiled binaries from the active Ethernet Qt Release build.
+cmake --build $build --target savlink-node savlink-desktop --config Release --parallel 4
+if ($LASTEXITCODE -ne 0) { throw 'SavLink Release build failed; installer packaging was stopped.' }
+
+# Only this generated staging directory is cleared; INSTALL and user data are preserved.
+if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
 New-Item -ItemType Directory -Path $bin -Force | Out-Null
 
-$required = @(
-  'savlink-desktop.exe','savlink-node.exe','Qt6Core.dll','Qt6Gui.dll',
-  'Qt6Network.dll','Qt6Svg.dll','Qt6Widgets.dll','D3Dcompiler_47.dll',
-  'opengl32sw.dll','libgcc_s_seh-1.dll','libstdc++-6.dll',
-  'libwinpthread-1.dll','winfsp-x64.dll'
-)
+$required = @('savlink-desktop.exe','savlink-node.exe','winfsp-x64.dll')
 foreach ($name in $required) {
   $source = Join-Path $build $name
-  if (!(Test-Path $source)) { throw "Required recovery runtime file missing: $source" }
+  if (!(Test-Path $source)) { throw "Required installer runtime file missing: $source" }
   Copy-Item $source $bin
-}
-
-$plugins = @('generic','iconengines','imageformats','networkinformation','platforms','styles','tls')
-foreach ($name in $plugins) {
-  $source = Join-Path $build $name
-  if (Test-Path $source) { Copy-Item $source $bin -Recurse }
 }
 
 $logoSource = Join-Path $repo 'apps\windows\assets'
 if (!(Test-Path (Join-Path $logoSource 'savlink.svg'))) { throw 'SavLink logo asset is missing.' }
-Copy-Item $logoSource (Join-Path $bin 'assets') -Recurse
-Copy-Item (Join-Path $PSScriptRoot 'SavLink-EthernetFallback.ps1') $payload
+New-Item -ItemType Directory -Path (Join-Path $bin 'assets') -Force | Out-Null
+Copy-Item (Join-Path $logoSource 'savlink.svg') (Join-Path $bin 'assets\savlink.svg')
 Copy-Item (Join-Path $PSScriptRoot 'Install-SavLinkPrerequisites.ps1') $payload
 
 & $windeploy --release --no-translations --compiler-runtime (Join-Path $bin 'savlink-desktop.exe')
 if ($LASTEXITCODE -ne 0) { throw 'Qt runtime deployment failed.' }
+$deployedRuntime = @(
+  'Qt6Core.dll','Qt6Gui.dll','Qt6Network.dll','Qt6Svg.dll','Qt6Widgets.dll',
+  'D3Dcompiler_47.dll','opengl32sw.dll','libgcc_s_seh-1.dll',
+  'libstdc++-6.dll','libwinpthread-1.dll','winfsp-x64.dll'
+)
+foreach ($name in $deployedRuntime) {
+  if (!(Test-Path (Join-Path $bin $name))) { throw "Required deployed runtime file missing: $name" }
+}
 
 $readme = @'
-SavLink for Windows 0.5.9 Ethernet Test Build
+SavLink for Windows 0.5.10 Gaming Performance Test Build
 ========================================
 
-This is a separately staged Ethernet test build compiled from the current SavLink source tree. It includes experimental automatic direct-Ethernet IPv4 setup and is intended for testing on both PCs.
+This is a separately staged Windows test build compiled from the current SavLink source tree. Gaming Mode uses 4 MiB read/cache blocks and a 512 MiB cache; Normal Mode retains its 512 KiB blocks and 64 MiB cache. The Gaming Mode preference is selected on the remote PC and applies to newly created mounts. Install this same build on both PCs.
 
 Install
 -------
-Run SavLink-Windows-Setup-0.5.9-Ethernet-Test.exe. SavLink is installed per user; Windows requests administrator approval only for WinFsp system components and local-network firewall rules.
+Run SavLink-Windows-Setup-0.5.10-Gaming-Performance.exe. SavLink is installed per user; Windows requests administrator approval only for WinFsp system components and local-network firewall rules.
 
 Prerequisites
 -------------
@@ -75,6 +76,12 @@ The installer checks for WinFsp and installs the verified official WinFsp MSI wh
 Network
 -------
 For a direct Ethernet cable without a router, use Devices > Pair with a PC / Listen for PC pairing. If needed, configure the physical Ethernet adapter on each PC. SavLink independently chooses a random unused 192.168.100.1-254 address per PC. The existing adapter configuration is preserved; restore the temporary address from the Devices page when finished.
+
+Diagnostics
+-----------
+SavLink records timestamped connection diagnostics on each PC. For this Ethernet test build, logs are stored at:
+%LOCALAPPDATA%\SavLink\SavLink-Ethernet-Test\Logs\connection.log
+connection.log includes TCP connection attempts, TLS 1.3 handshake progress, peer authentication results, session generations, resets, and transport errors. pairing.log records pairing listener/client attempts, cryptographic identity-proof outcomes, approval decisions, and pairing results. Neither log records private keys, authentication secrets, or file contents. Each log rotates at approximately 5 MB; collect connection.log, connection.log.1, pairing.log and pairing.log.1 from BOTH PCs after a test.
 
 Security and privacy
 --------------------
@@ -95,8 +102,11 @@ Set-Content -Path $readmePath -Value $readme -Encoding UTF8
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
 if (!(Test-Path $outFile)) { throw "Installer output was not created: $outFile" }
 
-Write-Host "Recovery installer created: $outFile"
-Write-Host "SHA256: $((Get-FileHash $outFile -Algorithm SHA256).Hash)"
-Write-Host "Size: $((Get-Item $outFile).Length) bytes"
+$installDir = Join-Path $repo 'INSTALL'
+New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+$installCopy = Join-Path $installDir (Split-Path $outFile -Leaf)
+Copy-Item $outFile $installCopy -Force
 
-
+Write-Host "Gaming Performance installer created: $installCopy"
+Write-Host "SHA256: $((Get-FileHash $installCopy -Algorithm SHA256).Hash)"
+Write-Host "Size: $((Get-Item $installCopy).Length) bytes"

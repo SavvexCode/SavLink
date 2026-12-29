@@ -1,8 +1,9 @@
-SavLink Experimental Test Packages
+﻿SavLink Experimental Test Packages
 ==================================
 
-Windows: SavLink-Windows-Setup-0.5.8-Ethernet-Test.exe
-Android: SavLink-Android-0.5.2-Test.apk
+Windows: SavLink-Windows-Setup-0.5.10-Gaming-Performance.exe
+Gaming Mode: 4 MiB read/cache blocks and 512 MiB cache; Normal Mode remains 512 KiB blocks and 64 MiB cache. Gaming Mode preference is selected on the remote PC and applies to new mounts.
+Android: SavLink-Android-0.5.3-Test.apk
 
 IDENTITY AND SIGNING FIX
 ------------------------
@@ -30,16 +31,16 @@ The Android APK is a debug-signed side-by-side test package (application ID mw.s
 
 TEST STATUS
 -----------
-Windows Qt Release build: successful.
-Identity state-directory test: passed. It verifies initialization and signing from SAVLINK_HOME while the process runs in an unrelated working directory, and confirms identity/key persistence across restarts.
-Other Windows tests: LAN discovery, WinFsp read-only mount, Ethernet fallback safety and protocol tests passed.
-One existing authenticated_filesystem_loopback test currently fails after pairing and persistent authenticated LIST/STAT/READ checks pass; the later share-client connection is reset by the server (Winsock 10054). This remains under investigation and means the full Windows suite is NOT green.
-Android debug build: previously successful; this identity fix did not change Android code. There are currently no Android unit tests (Gradle reports testDebugUnitTest NO-SOURCE).
-No physical Windows-to-Windows, Windows-to-Android or Android-to-Android test has been completed. Automated tests do not prove real-device network pairing or storage browsing.
+Windows Ethernet Qt Release build: successful from the current source tree.
+Gaming Mode read-size upgrade: protocol and filesystem read limits raised to 4 MiB for Gaming Mode; Normal Mode retains its previous 512 KiB cache block size. The updated Gaming Mode is not yet validated against a physical game workload.
+Current Windows CTest suite: 13/13 passed, including authenticated filesystem loopback, LAN discovery, WinFsp read-only mount, Ethernet fallback safety and Windows identity-state tests.
+Diagnostics: each PC stores connection.log and pairing.log under %LOCALAPPDATA%\SavLink\SavLink-Ethernet-Test\Logs. connection.log records TCP attempts, TLS 1.3 handshake rounds, authentication outcomes, session generations, resets and transport failures. pairing.log records pairing attempts, identity-proof results and approval decisions. Logs rotate at approximately 5 MB; collect both current logs and any .1 rotated copies from both PCs.
+Android-to-Android secure pairing is not implemented. Android pairing and Windows/Android interoperability still need separate physical-device validation.
+No physical Windows-to-Windows direct-Ethernet file transfer has yet been validated. Automated tests do not prove real-device network pairing or storage browsing.
 
 Do not uninstall the working SavLink installations to test these packages.
 
 Checksums (SHA-256)
 -------------------
-Windows: 14E7A8C6BE1E16CDD26E7FE0DF2BF6AFD1ED44FA3586566CC9FDA7637A4099C5
+Windows: B02BEC393611EE2F3723F3DCF49893AD6E07496416B893C4863A85347DA577F2
 Android: 3A2A6A10F4AF20556D48254FF29FB0E5A6C6BD1A10E8B4BA6CA1349094B2D35
