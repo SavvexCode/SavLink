@@ -35,6 +35,7 @@ static_assert(offsetof(FSP_FILE_SYSTEM, Interface) == 728,
 #include <cctype>
 #include <iterator>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <condition_variable>
 #include <cstring>
@@ -55,6 +56,28 @@ static_assert(offsetof(FSP_FILE_SYSTEM, Interface) == 728,
 namespace
 {
     HANDLE debug_log_handle = INVALID_HANDLE_VALUE;
+
+    void service_start_log(const std::string& message) noexcept
+    {
+        static std::mutex log_mutex;
+        try
+        {
+            std::lock_guard<std::mutex> lock(log_mutex);
+            std::cout << "[WinFspStartup] " << message << std::endl;
+        }
+        catch (...) {}
+    }
+
+    void service_start_status(const char* operation, NTSTATUS status) noexcept
+    {
+        try
+        {
+            char value[32]{};
+            std::snprintf(value, sizeof(value), "0x%08lX", static_cast<unsigned long>(status));
+            service_start_log(std::string(operation) + " returned NTSTATUS " + value);
+        }
+        catch (...) {}
+    }
 
     void trace_callback(const char* name) noexcept
     {
@@ -1201,8 +1224,15 @@ namespace
         auto* config = static_cast<MountConfig*>(service->UserContext);
         try
         {
+            service_start_log("service_start entered; mount point=" +
+                utf8(const_cast<PWSTR>(config->mount_point.c_str())) +
+                "; peer=" + config->host + ":" + std::to_string(config->port));
+            service_start_log("MountState construction started");
             config->state = std::make_unique<MountState>(config->host.c_str(), config->port, config->writable);
+            service_start_log("MountState construction succeeded");
+
             config->interface = std::make_unique<FSP_FILE_SYSTEM_INTERFACE>(make_interface());
+            service_start_log("WinFsp callback interface created");
 
             FSP_FSCTL_VOLUME_PARAMS params{};
             params.Version = sizeof(params);
@@ -1226,8 +1256,10 @@ namespace
             wcscpy_s(params.FileSystemName, std::size(params.FileSystemName), L"SavLink");
 
             PWSTR device_path = const_cast<PWSTR>(L"" FSP_FSCTL_DISK_DEVICE_NAME);
+            service_start_log("Calling FspFileSystemCreate");
             NTSTATUS status = FspFileSystemCreate(device_path, &params,
                 config->interface.get(), &config->file_system);
+            service_start_status("FspFileSystemCreate", status);
             if (!NT_SUCCESS(status)) return status;
             trace_callback("FspFileSystemCreate:success");
             if (GetEnvironmentVariableW(L"SAVLINK_DEBUG", nullptr, 0)) debug_log_handle = CreateFileW(
@@ -1240,16 +1272,23 @@ namespace
                 FspFileSystemSetDebugLog(config->file_system, 0xffffffff);
             }
             config->file_system->UserContext = config->state.get();
+
+            service_start_log("Calling FspFileSystemSetMountPoint");
             status = FspFileSystemSetMountPoint(config->file_system,
                 const_cast<PWSTR>(config->mount_point.c_str()));
+            service_start_status("FspFileSystemSetMountPoint", status);
             if (!NT_SUCCESS(status)) return status;
             trace_callback("SetMountPoint:success");
 
+            service_start_log("Calling FspFileSystemStartDispatcher");
             status = FspFileSystemStartDispatcher(config->file_system, 0);
+            service_start_status("FspFileSystemStartDispatcher", status);
             if (!NT_SUCCESS(status)) return status;
             trace_callback("StartDispatcher:success");
+
             NTSTATUS dispatcher_result = STATUS_SUCCESS;
             FspFileSystemGetDispatcherResult(config->file_system, &dispatcher_result);
+            service_start_status("FspFileSystemGetDispatcherResult", dispatcher_result);
             FspDebugLog("SavLink dispatcher: threads=%lu result=%08lx",
                 config->file_system->DispatcherThreadCount, dispatcher_result);
             FspDebugLog("SavLink interface: present=%u GetVolumeInfo=%u Create=%u Open=%u",
@@ -1271,6 +1310,7 @@ namespace
                       << utf8(const_cast<PWSTR>(config->mount_point.c_str())) << ":\n";
             std::cout << "Authenticated peer: " << config->host << "\n";
             std::cout << "Press ENTER to unmount safely.\n" << std::flush;
+            service_start_log("WinFsp service startup completed");
             if (!config->stop_event_name.empty())
             {
                 const auto event_name = config->stop_event_name;
@@ -1298,7 +1338,13 @@ namespace
         }
         catch (const std::exception& error)
         {
+            service_start_log(std::string("service_start threw std::exception: ") + error.what());
             trace_callback((std::string("ServiceStartError: ") + error.what()).c_str());
+            return STATUS_UNSUCCESSFUL;
+        }
+        catch (...)
+        {
+            service_start_log("service_start threw an unknown exception");
             return STATUS_UNSUCCESSFUL;
         }
     }
@@ -1330,7 +1376,9 @@ namespace savlink::winfsp
                           const std::wstring& mount_point, bool writable,
                           const std::wstring& stop_event_name)
     {
+        service_start_log("Loading WinFsp runtime");
         const auto load_status = FspLoad(0);
+        service_start_status("FspLoad", load_status);
         if (!NT_SUCCESS(load_status))
             throw std::runtime_error("Could not load WinFsp runtime: " + std::to_string(load_status));
 
@@ -1344,8 +1392,15 @@ namespace savlink::winfsp
         // a distinct WinFsp service identity for independent lifecycle control.
         std::wstring service_name=L"SavLink-";
         if(!mount_point.empty()) service_name.push_back(mount_point.front());
+        service_start_log("Starting WinFsp service host; service=" +
+            utf8(const_cast<PWSTR>(service_name.c_str())));
         const ULONG exit_code = FspServiceRunEx(
             service_name.data(), service_start, service_stop, nullptr, &config);
+        char exit_status[32]{};
+        std::snprintf(exit_status, sizeof(exit_status), "0x%08lX",
+            static_cast<unsigned long>(exit_code));
+        service_start_log("FspServiceRunEx returned " + std::to_string(exit_code) +
+            " (" + exit_status + ")");
         if (exit_code != ERROR_SUCCESS)
             throw std::runtime_error("WinFsp service host exited with code " + std::to_string(exit_code));
     }

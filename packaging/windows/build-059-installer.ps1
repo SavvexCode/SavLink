@@ -1,11 +1,11 @@
 ﻿$ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $build = Join-Path $repo 'build-ethernet-qt1310'
-$staging = Join-Path $repo 'dist\windows\test-0510'
+$staging = Join-Path $repo 'dist\windows\test-0511'
 $payload = Join-Path $staging 'payload'
 $bin = Join-Path $payload 'bin'
 $readmePath = Join-Path $staging 'README-INSTALL.txt'
-$outFile = Join-Path $staging 'SavLink-Windows-Setup-0.5.10-Gaming-Performance.exe'
+$outFile = Join-Path $staging 'SavLink-Windows-Setup-0.5.11-WinFsp-Diagnostics.exe'
 $windeploy = 'C:\Users\user\Qt\6.8.3\mingw_64\bin\windeployqt.exe'
 $isccCandidates = @(
   "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
@@ -60,14 +60,14 @@ foreach ($name in $deployedRuntime) {
 }
 
 $readme = @'
-SavLink for Windows 0.5.10 Gaming Performance Test Build
+SavLink for Windows 0.5.11 WinFsp Diagnostics Test Build
 ========================================
 
 This is a separately staged Windows test build compiled from the current SavLink source tree. Gaming Mode uses 4 MiB read/cache blocks and a 512 MiB cache; Normal Mode retains its 512 KiB blocks and 64 MiB cache. The Gaming Mode preference is selected on the remote PC and applies to newly created mounts. Install this same build on both PCs.
 
 Install
 -------
-Run SavLink-Windows-Setup-0.5.10-Gaming-Performance.exe. SavLink is installed per user; Windows requests administrator approval only for WinFsp system components and local-network firewall rules.
+Run SavLink-Windows-Setup-0.5.11-WinFsp-Diagnostics.exe. SavLink is installed per user; Windows requests administrator approval only for WinFsp system components and local-network firewall rules.
 
 Prerequisites
 -------------
@@ -81,7 +81,7 @@ Diagnostics
 -----------
 SavLink records timestamped connection diagnostics on each PC. For this Ethernet test build, logs are stored at:
 %LOCALAPPDATA%\SavLink\SavLink-Ethernet-Test\Logs\connection.log
-connection.log includes TCP connection attempts, TLS 1.3 handshake progress, peer authentication results, session generations, resets, and transport errors. pairing.log records pairing listener/client attempts, cryptographic identity-proof outcomes, approval decisions, and pairing results. Neither log records private keys, authentication secrets, or file contents. Each log rotates at approximately 5 MB; collect connection.log, connection.log.1, pairing.log and pairing.log.1 from BOTH PCs after a test.
+connection.log includes TCP connection attempts, TLS 1.3 handshake progress, peer authentication results, session generations, resets, and transport errors. pairing.log records pairing listener/client attempts, cryptographic identity-proof outcomes, approval decisions, and pairing results. The mount worker log (savlink-S.log) now includes [WinFspStartup] milestones for WinFsp loading, MountState construction, filesystem creation, mount-point setup, dispatcher startup, exact NTSTATUS values, exceptions, and the final FspServiceRunEx exit code in decimal and hexadecimal. These startup messages are emitted even when SAVLINK_DEBUG is not enabled. Neither diagnostic log records private keys, authentication secrets, or file contents. Each connection/pairing log rotates at approximately 5 MB; collect the current logs and any .1 rotated copies from BOTH PCs after a test.
 
 Security and privacy
 --------------------
@@ -107,6 +107,6 @@ New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 $installCopy = Join-Path $installDir (Split-Path $outFile -Leaf)
 Copy-Item $outFile $installCopy -Force
 
-Write-Host "Gaming Performance installer created: $installCopy"
+Write-Host "WinFsp Diagnostics installer created: $installCopy"
 Write-Host "SHA256: $((Get-FileHash $installCopy -Algorithm SHA256).Hash)"
 Write-Host "Size: $((Get-Item $installCopy).Length) bytes"

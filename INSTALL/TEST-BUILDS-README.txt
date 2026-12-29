@@ -1,7 +1,7 @@
-﻿SavLink Experimental Test Packages
+SavLink Experimental Test Packages
 ==================================
 
-Windows: SavLink-Windows-Setup-0.5.10-Gaming-Performance.exe
+Windows: SavLink-Windows-Setup-0.5.11-WinFsp-Diagnostics.exe
 Gaming Mode: 4 MiB read/cache blocks and 512 MiB cache; Normal Mode remains 512 KiB blocks and 64 MiB cache. Gaming Mode preference is selected on the remote PC and applies to new mounts.
 Android: SavLink-Android-0.5.3-Test.apk
 
@@ -32,9 +32,10 @@ The Android APK is a debug-signed side-by-side test package (application ID mw.s
 TEST STATUS
 -----------
 Windows Ethernet Qt Release build: successful from the current source tree.
+WinFsp startup diagnostics: 0.5.11 logs each startup stage, exact NTSTATUS results for filesystem creation/mount-point/dispatcher operations, caught exceptions, and FspServiceRunEx exit code (decimal and hexadecimal) in savlink-S.log.
 Gaming Mode read-size upgrade: protocol and filesystem read limits raised to 4 MiB for Gaming Mode; Normal Mode retains its previous 512 KiB cache block size. The updated Gaming Mode is not yet validated against a physical game workload.
 Current Windows CTest suite: 13/13 passed, including authenticated filesystem loopback, LAN discovery, WinFsp read-only mount, Ethernet fallback safety and Windows identity-state tests.
-Diagnostics: each PC stores connection.log and pairing.log under %LOCALAPPDATA%\SavLink\SavLink-Ethernet-Test\Logs. connection.log records TCP attempts, TLS 1.3 handshake rounds, authentication outcomes, session generations, resets and transport failures. pairing.log records pairing attempts, identity-proof results and approval decisions. Logs rotate at approximately 5 MB; collect both current logs and any .1 rotated copies from both PCs.
+Diagnostics: each PC stores connection.log and pairing.log under %LOCALAPPDATA%\SavLink\SavLink-Ethernet-Test\Logs. The mount worker log is %LOCALAPPDATA%\Programs\SavLink-Ethernet-Test\bin\savlink-S.log. It includes [WinFspStartup] stage markers, exact NTSTATUS results, caught exceptions and the FspServiceRunEx exit code. connection.log records TCP attempts, TLS 1.3 handshake rounds, authentication outcomes, session generations, resets and transport failures. pairing.log records pairing attempts, identity-proof results and approval decisions. The connection/pairing logs rotate at approximately 5 MB; collect all three logs from both PCs.
 Android-to-Android secure pairing is not implemented. Android pairing and Windows/Android interoperability still need separate physical-device validation.
 No physical Windows-to-Windows direct-Ethernet file transfer has yet been validated. Automated tests do not prove real-device network pairing or storage browsing.
 
@@ -42,5 +43,5 @@ Do not uninstall the working SavLink installations to test these packages.
 
 Checksums (SHA-256)
 -------------------
-Windows: B02BEC393611EE2F3723F3DCF49893AD6E07496416B893C4863A85347DA577F2
+Windows: FEBFFD8774E15BDB2BF57979B4D79121322C8FFF5E65501A374F7E3A05459C5C
 Android: 3A2A6A10F4AF20556D48254FF29FB0E5A6C6BD1A10E8B4BA6CA1349094B2D35
