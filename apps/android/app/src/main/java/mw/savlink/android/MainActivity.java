@@ -51,6 +51,12 @@ public final class MainActivity extends Activity {
     private String deviceId;
     private AndroidIdentity identity;
     private boolean shareRequested;
+    private boolean pairingActive;
+    private String lastDeviceState="";
+    private RemotePcClient saveClient;
+    private String savePath;
+    private long saveSize;
+    private static final int SAVE_FILE=42;
     private String currentTab="Devices";
     private static final String PREF_AUTO_DISCOVERY="auto_discovery";
 
@@ -101,6 +107,8 @@ public final class MainActivity extends Activity {
         if(Build.VERSION.SDK_INT>=33) registerReceiver(shareStatusReceiver,shareFilter,Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(shareStatusReceiver,shareFilter);
 
+        if(Build.VERSION.SDK_INT>=33&&checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=android.content.pm.PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},7);
         loadSavedFolders(prefs);
         shareRequested=prefs.getBoolean("sharing_enabled",false);
         renderTab("Devices");
@@ -145,7 +153,7 @@ public final class MainActivity extends Activity {
         words.addView(label("SavLink",19,TEXT,true));
         words.addView(label("YOUR STORAGE. YOUR NETWORK.",9,MUTED,true));
         header.addView(words,new LinearLayout.LayoutParams(0,-2,1));
-        TextView version=label("0.5.0",10,MUTED,true);
+        TextView version=label("0.6.1",10,MUTED,true);
         header.addView(version);
         parent.addView(header);
         space(parent,dp(30));
@@ -217,6 +225,7 @@ public final class MainActivity extends Activity {
         pbp.topMargin=dp(10);
         page.addView(pairButton,pbp);
         pairButton.setOnClickListener(v->startPairing());
+        if(pairingActive){pairButton.setEnabled(false);pairView.setText("Waiting for your PC to connect");}
         space(page,dp(22));
         TextView note=label("Your network. Your devices. Your choice.",11,MUTED,false);
         note.setGravity(Gravity.CENTER);
@@ -265,6 +274,18 @@ public final class MainActivity extends Activity {
         writeSwitch.setChecked(getSharedPreferences("savlink",MODE_PRIVATE).getBoolean("allow_write",false));
         writeSwitch.setOnCheckedChangeListener((v,on)->getSharedPreferences("savlink",MODE_PRIVATE).edit().putBoolean("allow_write",on).apply());
         page.addView(writeSwitch);
+        if(Build.VERSION.SDK_INT>=30) {
+            Switch full=new Switch(this);
+            full.setText("Share all phone storage (like an SD card)");
+            full.setTextColor(TEXT);
+            full.setChecked(FullStorage.enabled(this));
+            full.setOnCheckedChangeListener((v,on)->{
+                getSharedPreferences("savlink",MODE_PRIVATE).edit().putBoolean("full_storage",on).apply();
+                if(on&&!android.os.Environment.isExternalStorageManager())
+                    startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,Uri.parse("package:"+getPackageName())));
+            });
+            page.addView(full);
+        }
         space(page,dp(17));
         page.addView(label("Folder permissions are managed by Android. Removing a folder here does not delete its contents.",11,MUTED,false));
     }
@@ -337,7 +358,7 @@ public final class MainActivity extends Activity {
         page.addView(repo,rp);
         repo.setOnClickListener(v->openUrl("https://github.com/SavvexCode/SavLink"));
         space(page,dp(24));
-        TextView meta=label("SAVLINK FOR ANDROID  ·  VERSION 0.5.0",10,MUTED,true);
+        TextView meta=label("SAVLINK FOR ANDROID  ·  VERSION 0.6.1",10,MUTED,true);
         meta.setGravity(Gravity.CENTER);
         page.addView(meta);
     }
@@ -369,7 +390,7 @@ public final class MainActivity extends Activity {
         space(page,dp(20));
         page.addView(label("APP INFORMATION",10,BLUE,true));
         space(page,dp(9));
-        page.addView(label("Version     0.5.0\nPlatform    Android\nDevice ID   "+shortId(deviceId),12,MUTED,false));
+        page.addView(label("Version     0.6.1\nPlatform    Android\nDevice ID   "+shortId(deviceId),12,MUTED,false));
         space(page,dp(22));
         separator(page);
         TextView about=label("About SavLink     ›",15,TEXT,true);
@@ -410,7 +431,6 @@ public final class MainActivity extends Activity {
 
     private void refreshDeviceGroups() {
         if(deviceGroups==null)return;
-        deviceGroups.removeAllViews();
         Map<String,?> trusted=getSharedPreferences("savlink_trust",MODE_PRIVATE).getAll();
         Set<String> trustedIds=new HashSet<>();
         for(String key:trusted.keySet())
@@ -427,6 +447,12 @@ public final class MainActivity extends Activity {
             }
         }
 
+        StringBuilder state=new StringBuilder(new TreeMap<String,Object>(trusted).toString());
+        for(PeerInfo peer:nearby)state.append(peer.id).append(peer.endpoint).append(peer.name);
+        synchronized(peers){for(String id:new TreeSet<>(trustedIds)){PeerInfo s=peers.get(id);state.append(s!=null&&now-s.lastSeen<8000?s.endpoint:"-");}}
+        if(deviceGroups.getChildCount()>0&&state.toString().equals(lastDeviceState))return;
+        lastDeviceState=state.toString();
+        deviceGroups.removeAllViews();
         addDeviceSection(deviceGroups,"TRUSTED DEVICES",
             trustedIds.isEmpty()?"Devices you have approved will appear here.":"Your approved devices.");
         if(trustedIds.isEmpty()) addEmptyDeviceLine(deviceGroups,"No trusted devices yet.");
@@ -440,7 +466,7 @@ public final class MainActivity extends Activity {
                 synchronized(peers){seen=peers.get(id);}
                 boolean online=seen!=null&&now-seen.lastSeen<8000;
                 addDeviceRow(deviceGroups,id,name,online,
-                    online?"Online · "+seen.endpoint:"Offline · Last seen device",true);
+                    online?"Online · "+seen.endpoint:"Offline",true);
             }
         }
 
@@ -481,16 +507,27 @@ public final class MainActivity extends Activity {
         TextView state=label(trusted?(online?"TRUSTED":"OFFLINE"):"NEW",9,
             online?GREEN:MUTED,true);
         row.addView(state);
-        if(trusted && online) {
-            Button browse=button("Browse",true);
+        if(trusted) {
+            // Browsing finds the PC again by itself if its address changed.
+            Button browse=button("Open",true);
             LinearLayout.LayoutParams bp=new LinearLayout.LayoutParams(dp(76),dp(36));
             bp.leftMargin=dp(8);
             row.addView(browse,bp);
-            browse.setOnClickListener(v->{
-                PeerInfo peer;
-                synchronized(peers){peer=peers.get(id);}
-                if(peer!=null) browseRemote(peer);
-            });
+            browse.setOnClickListener(v->startActivity(new Intent(this,BrowserActivity.class).putExtra("id",id).putExtra("name",name)));
+        }
+        if(trusted) {
+            Button forget=button("Forget",false);
+            LinearLayout.LayoutParams fp=new LinearLayout.LayoutParams(dp(72),dp(36));
+            fp.leftMargin=dp(6);
+            row.addView(forget,fp);
+            forget.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Forget "+name+"?")
+                .setMessage("It will have to be paired again before it can connect.")
+                .setPositiveButton("Forget",(d,w)->{
+                    getSharedPreferences("savlink_trust",MODE_PRIVATE).edit().remove(id).remove(id+"_fp").remove(id+"_name").apply();
+                    getSharedPreferences("savlink_endpoints",MODE_PRIVATE).edit().remove(id).apply();
+                    notifyFilesApp();
+                    refreshDeviceGroups();
+                }).setNegativeButton("Keep",null).show());
         }
         parent.addView(row);
         if(!trusted && !renderedPeerIds.contains(id)) {
@@ -511,11 +548,11 @@ public final class MainActivity extends Activity {
         catch(Exception e){Toast.makeText(this,"Invalid device port",Toast.LENGTH_SHORT).show();return;}
         ProgressDialog progress=new ProgressDialog(this);
         progress.setMessage("Connecting securely to "+peer.name+"…");
-        progress.setCancelable(false);progress.show();
+        progress.setCancelable(true);progress.show();
         new Thread(()->{
             try {
                 RemotePcClient client=new RemotePcClient(identity,host,port,peer.id);
-                runOnUiThread(()->{if(!isFinishing()){progress.dismiss();showRemoteFolder(peer,client,"");}else client.close();});
+                runOnUiThread(()->{if(!isFinishing()&&progress.isShowing()){progress.dismiss();showRemoteFolder(peer,client,"");}else client.close();});
             } catch(Exception e) {
                 runOnUiThread(()->{progress.dismiss();new AlertDialog.Builder(this).setTitle("Could not connect")
                     .setMessage(e.getMessage()).setPositiveButton("OK",null).show();});
@@ -526,12 +563,13 @@ public final class MainActivity extends Activity {
     private void showRemoteFolder(PeerInfo peer,RemotePcClient client,String path) {
         ProgressDialog progress=new ProgressDialog(this);
         progress.setMessage("Loading "+(path.isEmpty()?"shared folder":path)+"…");
-        progress.setCancelable(false);progress.show();
+        progress.setCancelable(true);progress.show();
+        progress.setOnCancelListener(d->client.close());
         new Thread(()->{
             try {
                 List<RemotePcClient.Entry> entries=client.list(path);
                 runOnUiThread(()->{
-                    if(isFinishing()){client.close();return;}
+                    if(isFinishing()||!progress.isShowing()){client.close();return;}
                     progress.dismiss();
                     String[] labels=new String[entries.size()];
                     for(int i=0;i<entries.size();i++){
@@ -565,7 +603,8 @@ public final class MainActivity extends Activity {
             lower.endsWith(".aac")||lower.endsWith(".ogg")||lower.endsWith(".flac");
         if(!media) {
             new AlertDialog.Builder(this).setTitle("File selected").setMessage(path+"\n\nPreview is available for common audio and video formats.")
-                .setPositiveButton("Back to folder",(d,w)->showRemoteFolder(peer,client,parentPath)).show();return;
+                .setPositiveButton("Back to folder",(d,w)->showRemoteFolder(peer,client,parentPath))
+                .setNeutralButton("Save to phone",(d,w)->saveToPhone(client,path,size)).show();return;
         }
         ProgressDialog progress=new ProgressDialog(this);progress.setMessage("Opening media stream…");progress.setCancelable(false);progress.show();
         new Thread(()->{
@@ -579,7 +618,8 @@ public final class MainActivity extends Activity {
                     layout.setPadding(dp(12),dp(8),dp(12),dp(8));
                     layout.addView(surface,new LinearLayout.LayoutParams(-1,dp(220)));
                     TextView caption=label(path,12,MUTED,false);caption.setMaxLines(2);layout.addView(caption);
-                    AlertDialog dialog=new AlertDialog.Builder(this).setTitle("SavLink · "+peer.name).setView(layout).setNegativeButton("Close",null).create();
+                    AlertDialog dialog=new AlertDialog.Builder(this).setTitle("SavLink · "+peer.name).setView(layout).setNegativeButton("Close",null)
+                        .setNeutralButton("Save to phone",(d,w)->saveToPhone(client,path,size)).create();
                     android.media.MediaPlayer player=new android.media.MediaPlayer();
                     final long fileHandle=h;
                     player.setDataSource(new android.media.MediaDataSource(){
@@ -617,6 +657,43 @@ public final class MainActivity extends Activity {
         },"SavLink-Media-Open").start();
     }
 
+    private void notifyFilesApp() {
+        getContentResolver().notifyChange(android.provider.DocumentsContract.buildRootsUri(SavLinkDocumentsProvider.authority(this)),null);
+    }
+
+    private void saveToPhone(RemotePcClient client,String path,long size) {
+        saveClient=client; savePath=path; saveSize=size;
+        Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("application/octet-stream");
+        i.putExtra(Intent.EXTRA_TITLE,path.substring(path.lastIndexOf('/')+1));
+        startActivityForResult(i,SAVE_FILE);
+    }
+
+    // Uses its own connection so closing the browser does not stop the copy.
+    private void copyToPhone(Uri target) {
+        final String path=savePath; final long size=saveSize; final RemotePcClient client=saveClient;
+        if(client==null)return;
+        Toast.makeText(this,"Saving\u2026",Toast.LENGTH_SHORT).show();
+        new Thread(()->{
+            String result="Saved to phone";
+            try(OutputStream out=getContentResolver().openOutputStream(target)) {
+                long handle=client.openRead(path), at=0;
+                while(at<size) {
+                    byte[] data=client.read(handle,at,(int)Math.min(RemotePcClient.CHUNK,size-at));
+                    if(data.length==0)throw new IOException("The file ended early");
+                    out.write(data); at+=data.length;
+                }
+                client.closeHandle(handle);
+            } catch(Exception e) {
+                result="Save failed: "+e.getMessage();
+                try{android.provider.DocumentsContract.deleteDocument(getContentResolver(),target);}catch(Exception ignored){}
+            }
+            final String message=result;
+            runOnUiThread(()->Toast.makeText(this,message,Toast.LENGTH_LONG).show());
+        },"SavLink-Save").start();
+    }
+
     private void addBottomItem(String name,String glyph,boolean selected) {
         LinearLayout item=column();
         item.setGravity(Gravity.CENTER);
@@ -636,17 +713,20 @@ public final class MainActivity extends Activity {
 
     private void startPairing() {
         if(identity==null) { pairView.setText("Device identity could not be initialized"); return; }
+        pairingActive=true;
         pairButton.setEnabled(false);
         if(pairingIndicator!=null)pairingIndicator.setActive(true);
         SavLinkPairing.listen(this,identity,(name,id,fp,result)->new AlertDialog.Builder(this)
-            .setTitle("Trust this computer?")
-            .setMessage(name+"\nDevice ID: "+id+"\n\nSHA-256 fingerprint:\n"+fp+"\n\nOnly approve if this is your own device.")
-            .setPositiveButton("Trust device",(dialog,which)->result.accept(true))
+            .setTitle("Does your PC show this code?")
+            .setMessage(fp.substring(0,3)+" "+fp.substring(3)+"\n\n"+name+"\n\nApprove only if the codes match.")
+            .setPositiveButton("Codes match",(dialog,which)->result.accept(true))
             .setNegativeButton("Reject",(dialog,which)->result.accept(false))
             .setOnCancelListener(dialog->result.accept(false)).show(),
             message->runOnUiThread(()->{
                 if(pairView!=null)pairView.setText(message);
                 if(message.startsWith("Paired with")||message.startsWith("Pairing stopped")) {
+                    pairingActive=false;
+                    notifyFilesApp();
                     if(pairButton!=null)pairButton.setEnabled(true);
                     if(pairingIndicator!=null)pairingIndicator.setActive(false);
                     refreshDeviceGroups();
@@ -823,6 +903,10 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data) {
         super.onActivityResult(requestCode,resultCode,data);
+        if(requestCode==SAVE_FILE) {
+            if(resultCode==RESULT_OK&&data!=null&&data.getData()!=null)copyToPhone(data.getData());
+            return;
+        }
         if(requestCode!=PICK_FOLDER||resultCode!=RESULT_OK||data==null)return;
         Uri uri=data.getData();
         int flags=data.getFlags()&(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
@@ -856,7 +940,7 @@ public final class MainActivity extends Activity {
         for(int i=0;i<selectedTrees.size();i++)labels[i]=(i+1)+". "+selectedTrees.get(i).getLastPathSegment();
         new AlertDialog.Builder(this).setTitle("Remove a shared folder").setItems(labels,(dialog,which)->{
             selectedTrees.remove(which); saveFolders(); if(shareRequested)updateShareServiceFolders();
-            renderTab(currentTab); if(selectedTrees.isEmpty())stopShareServer();
+            renderTab(currentTab); if(selectedTrees.isEmpty()&&!FullStorage.enabled(this))stopShareServer();
         }).setNegativeButton("Close",null).show();
     }
 
@@ -896,9 +980,12 @@ public final class MainActivity extends Activity {
             InetAddress group=InetAddress.getByName(GROUP);
             socket=new MulticastSocket(null); socket.setReuseAddress(true);
             socket.bind(new InetSocketAddress(PORT));
-            NetworkInterface nic=chooseInterface();
-            if(nic!=null)socket.setNetworkInterface(nic);
-            socket.joinGroup(new InetSocketAddress(group,PORT),nic);
+            int joined=0;
+            for(NetworkInterface n:Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                try { if(n.isUp()&&!n.isLoopback()&&n.supportsMulticast()) { socket.joinGroup(new InetSocketAddress(group,PORT),n); joined++; } }
+                catch(IOException ignored) {}
+            }
+            if(joined==0)socket.joinGroup(group);
             byte[] receive=new byte[512];
             runOnUiThread(()->{if(statusView!=null)statusView.setText("Listening for SavLink devices");});
             while(running&&!socket.isClosed()) {
@@ -909,6 +996,12 @@ public final class MainActivity extends Activity {
                     String[] parts=msg.split("\\|",-1);
                     if(parts.length==4&&"SAVLINK/1".equals(parts[0])&&parts[1].length()==32&&!parts[1].equals(deviceId)) {
                         String endpoint=packet.getAddress().getHostAddress()+":"+parts[3];
+                        if(!"45823".equals(parts[3])&&getSharedPreferences("savlink_trust",MODE_PRIVATE).contains(parts[1]))
+                            getSharedPreferences("savlink_endpoints",MODE_PRIVATE).edit().putString(parts[1],endpoint).apply();
+                        if("45823".equals(parts[3])) synchronized(peers) {
+                            PeerInfo old=peers.get(parts[1]);
+                            if(old!=null)endpoint=old.endpoint;
+                        }
                         synchronized(peers){peers.put(parts[1],new PeerInfo(parts[1],parts[2],endpoint,System.currentTimeMillis()));}
                         runOnUiThread(()->refreshDeviceGroups());
                     }
@@ -938,7 +1031,7 @@ public final class MainActivity extends Activity {
         return null;
     }
     private void startShareServer() {
-        if(selectedTrees.isEmpty()){if(shareView!=null)shareView.setText("Add at least one folder before sharing");beginDiscoveryWhenReady();return;}
+        if(selectedTrees.isEmpty()&&!FullStorage.enabled(this)){if(shareView!=null)shareView.setText("Add at least one folder before sharing");beginDiscoveryWhenReady();return;}
         if(identity==null){if(shareView!=null)shareView.setText("Device identity unavailable");beginDiscoveryWhenReady();return;}
         if(shareRequested)return;
         shareRequested=true;

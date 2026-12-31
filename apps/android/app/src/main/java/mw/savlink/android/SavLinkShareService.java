@@ -33,6 +33,8 @@ public final class SavLinkShareService extends Service {
     private static final int SHARE_PORT = 45825;
 
     private SavLinkShareServer server;
+    private android.os.PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
     private AndroidIdentity identity;
     private volatile boolean discoveryRunning;
     private MulticastSocket discoverySocket;
@@ -64,7 +66,7 @@ public final class SavLinkShareService extends Service {
     private void startSharing() {
         if (server != null) return;
         List<Uri> trees = loadTrees();
-        if (trees.isEmpty()) {
+        if (trees.isEmpty() && !FullStorage.enabled(this)) {
             publishStatus("Sharing not started: add at least one folder first.");
             getPreferences().edit().putBoolean("sharing_enabled", false).apply();
             stopSelf();
@@ -81,6 +83,12 @@ public final class SavLinkShareService extends Service {
                 }
             });
             server.start();
+            android.os.PowerManager power = (android.os.PowerManager)getSystemService(POWER_SERVICE);
+            wakeLock = power.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "SavLink:sharing");
+            wakeLock.acquire();
+            wifiLock = ((WifiManager)getApplicationContext().getSystemService(WIFI_SERVICE))
+                .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "SavLink:sharing");
+            wifiLock.acquire();
             startDiscoveryAnnouncements();
         } catch (Exception e) {
             publishStatus("Sharing failed to start: " + e.getMessage());
@@ -100,14 +108,18 @@ public final class SavLinkShareService extends Service {
             try {
                 InetAddress group = InetAddress.getByName(DISCOVERY_GROUP);
                 discoverySocket = new MulticastSocket();
-                NetworkInterface nic = chooseInterface();
-                if (nic != null) discoverySocket.setNetworkInterface(nic);
-                String model = Build.MODEL == null ? "Android" : Build.MODEL.replace("|", "_");
+                                String model = Build.MODEL == null ? "Android" : Build.MODEL.replace("|", "_");
                 byte[] bytes = ("SAVLINK/1|" + identity.id() + "|" + model + "|" + SHARE_PORT)
                     .getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 DatagramPacket packet = new DatagramPacket(bytes, bytes.length, group, DISCOVERY_PORT);
                 while (discoveryRunning && !discoverySocket.isClosed()) {
-                    discoverySocket.send(packet);
+                    for (NetworkInterface n : java.util.Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                        try {
+                            if (!n.isUp() || n.isLoopback() || !n.supportsMulticast()) continue;
+                            discoverySocket.setNetworkInterface(n);
+                            discoverySocket.send(packet);
+                        } catch (java.io.IOException ignored) { }
+                    }
                     Thread.sleep(2000);
                 }
             } catch (InterruptedException ignored) {
@@ -196,6 +208,8 @@ public final class SavLinkShareService extends Service {
 
     @Override public void onDestroy() {
         stopDiscoveryAnnouncements();
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
         if (server != null) {
             server.stop();
             server = null;

@@ -35,6 +35,9 @@
 namespace
 {
     constexpr std::uint16_t default_tcp_port = 45822;
+    // LAN discovery is currently announced by the pairing listener (45823).
+    // Mounts must connect to the separate authenticated filesystem listener.
+    constexpr std::uint16_t default_share_port = 45825;
 
     const char* interface_kind_name(savlink::network::InterfaceKind kind)
     {
@@ -401,15 +404,22 @@ int main(int argc, char* argv[])
             });
             if (peer == trusted.end())
                 throw std::runtime_error("That device is not paired with a full pinned public key. Pair it first.");
-            const auto requested_share_port = argc >= 4 && std::string_view{argv[3]} != "auto" ? parse_port(argv[3]) : 0;
+            const auto requested_share_port = argc >= 4 && std::string_view{argv[3]} != "auto"
+                ? parse_port(argv[3]) : default_share_port;
             const std::string drive = argc >= 5 ? argv[4] : "R:";
             const std::wstring mount_point(drive.begin(), drive.end());
             const auto discovered = savlink::network::wait_for_peer(target_id);
-            const auto share_port = requested_share_port == 0 ? discovered.tcp_port : requested_share_port;
+            // wait_for_peer currently receives the pairing listener's discovery
+            // announcement (normally 45823), not the filesystem share endpoint.
+            // Never reuse discovered.tcp_port for a mount: the TLS filesystem
+            // service is a separate listener, currently 45825 by default.
+            const auto share_port = requested_share_port;
             const std::string host = !discovered.ipv4_address.empty()
                 ? discovered.ipv4_address
                 : discovered.ipv6_address + "%" + std::to_string(discovered.ipv6_scope_id);
-            std::cout << "Connecting to " << peer->name << " at " << host
+            std::cout << "Discovered " << peer->name << " at " << host
+                      << ":" << discovered.tcp_port << " (pairing/discovery); "
+                      << "connecting to filesystem share at " << host
                       << ":" << share_port << " and mounting " << drive << "\n";
             const std::wstring stop_event = argc == 6 ? std::wstring(argv[5], argv[5] + std::strlen(argv[5])) : std::wstring{};
             savlink::winfsp::run_remote_mount(host.c_str(), share_port, mount_point, false, stop_event);

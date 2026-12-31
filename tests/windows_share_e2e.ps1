@@ -7,6 +7,9 @@ $share = Join-Path $a "share"
 $approval = Join-Path $root "approve.txt"
 $pairServer = $null
 $shareServer = $null
+$reverseShareServer = $null
+$forwardDirectionClient = $null
+$reverseDirectionClient = $null
 $sessionCheckClient = $null
 $writeServer = $null
 $mkdirServer = $null
@@ -58,6 +61,9 @@ try {
     $pairServer.Refresh()
     $pairServerOutput = Get-Content (Join-Path $root "pair-server.out") -Raw
     if ($pairServerOutput -notmatch "Pairing completed") { throw "Pairing listener did not complete successfully: $pairServerOutput" }
+    $reverseShare = Join-Path $b "share"
+    New-Item -ItemType Directory -Force $reverseShare | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $reverseShare "reverse-hello.txt"), "Hello from the reverse SavLink direction.", [System.Text.UTF8Encoding]::new($false))
     $sharePort = Get-FreeLoopbackPort
     $shareServer = Start-Process -FilePath (Join-Path $a "savlink-node.exe") -ArgumentList @("--share-listen", $share, "$sharePort") -WorkingDirectory $a -RedirectStandardOutput (Join-Path $root "share-server.out") -RedirectStandardError (Join-Path $root "share-server.err") -PassThru -WindowStyle Hidden
     Start-Sleep -Milliseconds 500
@@ -69,6 +75,26 @@ try {
     if ($sessionCheckOutput -notmatch "Persistent authenticated filesystem session: PASS") { throw "Persistent remote session check did not complete: $sessionCheckOutput" }
     $shareClient = Start-Process -FilePath (Join-Path $b "savlink-node.exe") -ArgumentList @("--share-connect", "127.0.0.1", "hello.txt", "$sharePort") -WorkingDirectory $b -RedirectStandardOutput (Join-Path $root "share-client.out") -RedirectStandardError (Join-Path $root "share-client.err") -PassThru -Wait -WindowStyle Hidden
     if ($shareClient.ExitCode -ne 0) { throw "Share client failed" }
+
+    # Bidirectional regression: both isolated device processes listen at once,
+    # and both initiate authenticated filesystem clients in opposite directions.
+    $reversePort = Get-FreeLoopbackPort
+    $reverseShareServer = Start-Process -FilePath (Join-Path $b "savlink-node.exe") -ArgumentList @("--share-listen", $reverseShare, "$reversePort") -WorkingDirectory $b -RedirectStandardOutput (Join-Path $root "reverse-share-server.out") -RedirectStandardError (Join-Path $root "reverse-share-server.err") -PassThru -WindowStyle Hidden
+    Start-Sleep -Milliseconds 500
+    $forwardDirectionPath = Join-Path $b "from-device-a.txt"
+    $reverseDirectionPath = Join-Path $a "from-device-b.txt"
+    $forwardDirectionClient = Start-Process -FilePath (Join-Path $b "savlink-node.exe") -ArgumentList @("--share-get", "127.0.0.1", "hello.txt", $forwardDirectionPath, "$sharePort") -WorkingDirectory $b -RedirectStandardOutput (Join-Path $root "forward-direction.out") -RedirectStandardError (Join-Path $root "forward-direction.err") -PassThru -WindowStyle Hidden
+    $reverseDirectionClient = Start-Process -FilePath (Join-Path $a "savlink-node.exe") -ArgumentList @("--share-get", "127.0.0.1", "reverse-hello.txt", $reverseDirectionPath, "$reversePort") -WorkingDirectory $a -RedirectStandardOutput (Join-Path $root "reverse-direction.out") -RedirectStandardError (Join-Path $root "reverse-direction.err") -PassThru -WindowStyle Hidden
+    if (-not $forwardDirectionClient.WaitForExit(15000)) { $forwardDirectionClient.Kill(); throw "Forward-direction client timed out" }
+    if (-not $reverseDirectionClient.WaitForExit(15000)) { $reverseDirectionClient.Kill(); throw "Reverse-direction client timed out" }
+    $forwardDirectionClient.Refresh()
+    $reverseDirectionClient.Refresh()
+    if (-not (Test-Path $forwardDirectionPath) -or -not (Test-Path $reverseDirectionPath)) {
+        throw "One of the bidirectional clients did not create its destination. Forward: $(Get-Content (Join-Path $root 'forward-direction.err') -Raw) Reverse: $(Get-Content (Join-Path $root 'reverse-direction.err') -Raw)"
+    }
+    if ([System.IO.File]::ReadAllText($forwardDirectionPath) -ne "Hello from SavLink loopback integration test." -or [System.IO.File]::ReadAllText($reverseDirectionPath) -ne "Hello from the reverse SavLink direction.") { throw "Bidirectional concurrent sessions returned incorrect data" }
+    Write-Output "Bidirectional simultaneous share + mount-client sessions: PASS"
+
     $helloDownloadPath = Join-Path $b "hello-download.txt"
     $parallelDownloadPath = Join-Path $b "parallel-hello-download.txt"
     $secondClient = Start-Process -FilePath (Join-Path $b "savlink-node.exe") -ArgumentList @("--share-get", "127.0.0.1", "hello.txt", $helloDownloadPath, "$sharePort") -WorkingDirectory $b -RedirectStandardOutput (Join-Path $root "second-client.out") -RedirectStandardError (Join-Path $root "second-client.err") -PassThru -WindowStyle Hidden
@@ -156,7 +182,7 @@ catch {
     throw
 }
 finally {
-    foreach ($process in @($pairServer, $shareServer, $writeServer, $mkdirServer, $downloadServer, $renameServer, $removeServer, $statServer, $pairClient, $shareClient, $sessionCheckClient, $putClient, $getClient, $statClient, $renameClient, $removeClient, $mkdirClient, $secondClient, $thirdClient)) {
+    foreach ($process in @($pairServer, $shareServer, $reverseShareServer, $forwardDirectionClient, $reverseDirectionClient, $writeServer, $mkdirServer, $downloadServer, $renameServer, $removeServer, $statServer, $pairClient, $shareClient, $sessionCheckClient, $putClient, $getClient, $statClient, $renameClient, $removeClient, $mkdirClient, $secondClient, $thirdClient)) {
         Stop-SavLinkTestProcess $process
     }
     if (Test-Path $root) {

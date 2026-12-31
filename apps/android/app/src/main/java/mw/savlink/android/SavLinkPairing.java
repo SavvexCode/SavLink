@@ -48,27 +48,27 @@ final class SavLinkPairing {
                     BufferedReader in=new BufferedReader(new InputStreamReader(socket.getInputStream(),StandardCharsets.UTF_8));
                     BufferedWriter out=new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(),StandardCharsets.UTF_8));
                     String sid=identity.id(), skey=identity.publicKeyHex(), snonce=randomHex();
-                    String serverHello="HELLO|1|"+sid+"|"+skey+"|"+snonce;
-                    line(out,serverHello);
-                    String clientLine=readLine(in);
-                    String[] c=clientLine.split("\\|",-1);
-                    if(c.length!=5 || !c[0].equals("HELLO") || !c[1].equals("1") ||
+                    String sname=cleanName(android.os.Build.MODEL);
+                    line(out,"HELLO|2|"+sid+"|"+skey+"|"+sha256Hex(snonce)+"|"+sname);
+                    String[] c=readLine(in).split("\\|",-1);
+                    if(c.length!=6 || !c[0].equals("HELLO") || !c[1].equals("2") ||
                        c[2].length()!=32 || c[3].length()!=130 || c[4].length()!=64)
-                        throw new IOException("Invalid pairing identity from PC");
-                    String cid=c[2], ckey=c[3], cnonce=c[4];
+                        throw new IOException("Update SavLink on the PC, then try again");
+                    String cid=c[2], ckey=c[3], cnonce=c[4], cname=cleanName(c[5]);
                     if(cid.equals(sid)) throw new IOException("Cannot pair a device with itself");
-                    String transcript="SAVLINK-PAIRING-TRANSCRIPT/1\nSERVER|"+sid+"|"+skey+"|"+snonce+
-                        "\nCLIENT|"+cid+"|"+ckey+"|"+cnonce+"\n";
+                    line(out,"REVEAL|"+snonce);
+                    String transcript="SAVLINK-PAIRING-TRANSCRIPT/2\nSERVER|"+sid+"|"+skey+"|"+snonce+"|"+sname+
+                        "\nCLIENT|"+cid+"|"+ckey+"|"+cnonce+"|"+cname+"\n";
                     String[] sig=readLine(in).split("\\|",-1);
                     if(sig.length!=2 || !sig[0].equals("SIGNATURE") ||
                        !AndroidIdentity.verify(ckey,transcript.getBytes(StandardCharsets.UTF_8),AndroidIdentity.unhex(sig[1])))
                         throw new IOException("PC failed its identity proof");
                     line(out,"SIGNATURE|"+AndroidIdentity.hex(identity.sign(transcript.getBytes(StandardCharsets.UTF_8))));
-                    String fp=AndroidIdentity.hex(java.security.MessageDigest.getInstance("SHA-256").digest(AndroidIdentity.unhex(ckey)));
-                    status.update("PC identity verified. Waiting for your approval…");
+                    String code=String.format(java.util.Locale.ROOT,"%06d",Long.parseLong(sha256Hex(transcript).substring(0,8),16)%1000000L);
+                    status.update("Code "+code+": check that your PC shows the same one.");
                     CountDownLatch latch=new CountDownLatch(1);
                     boolean[] accepted={false};
-                    activity.runOnUiThread(() -> approval.request("Windows PC",cid,fp,value -> {
+                    activity.runOnUiThread(() -> approval.request(cname,cid,code,value -> {
                         accepted[0]=value; latch.countDown();
                     }));
                     if(!latch.await(120,TimeUnit.SECONDS)) accepted[0]=false;
@@ -79,14 +79,22 @@ final class SavLinkPairing {
                         line(out,"RESULT|REJECTED");
                         throw new IOException("Pairing rejected on one or both devices");
                     }
-                    identity.trust(cid,ckey,"Windows PC");
+                    identity.trust(cid,ckey,cname);
                     line(out,"RESULT|PAIRED");
-                    status.update("Paired with Windows PC. Device is now trusted.");
+                    status.update("Paired with "+cname+". You won't need to pair again.");
                 }
             } catch(Exception e) { status.update("Pairing stopped: "+e.getMessage()); }
         },"SavLink-Pairing").start();
     }
 
+    private static String cleanName(String value) {
+        String s=value==null?"":value.replace('|',' ').replaceAll("\\p{Cntrl}"," ").trim();
+        while(s.getBytes(StandardCharsets.UTF_8).length>48)s=s.substring(0,s.length()-1);
+        return s.isEmpty()?"Device":s;
+    }
+    private static String sha256Hex(String text) throws Exception {
+        return AndroidIdentity.hex(java.security.MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
+    }
     private static String randomHex() {
         byte[] b=new byte[32]; new SecureRandom().nextBytes(b); return AndroidIdentity.hex(b);
     }

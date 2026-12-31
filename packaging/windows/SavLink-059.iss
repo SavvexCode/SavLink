@@ -1,7 +1,7 @@
 [Setup]
 AppId={{8B1F2F64-0F31-4C63-9A2C-5C7D3B4B0A51}
-AppName=SavLink (WinFsp Diagnostics Test Build)
-AppVersion=0.5.11-winfsp-diagnostics
+AppName=SavLink (Bidirectional Endpoint Fix Test Build)
+AppVersion=0.5.13-endpoint-fix
 AppPublisher=SavLink
 AppMutex=SavLink.Desktop.Instance
 SetupMutex=SavLink.Setup
@@ -9,8 +9,8 @@ DefaultDirName={localappdata}\Programs\SavLink-Ethernet-Test
 DefaultGroupName=SavLink
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-OutputDir=..\..\dist\windows\test-0511
-OutputBaseFilename=SavLink-Windows-Setup-0.5.11-WinFsp-Diagnostics
+OutputDir=..\..\dist\windows\test-0513
+OutputBaseFilename=SavLink-Windows-Setup-0.5.13-Endpoint-Fix
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -24,9 +24,9 @@ RestartApplications=no
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 
 [Files]
-Source: "..\..\dist\windows\test-0511\payload\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\..\dist\windows\test-0511\README-INSTALL.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\dist\windows\test-0511\payload\Install-SavLinkPrerequisites.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\windows\test-0513\payload\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\..\dist\windows\test-0513\README-INSTALL.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\windows\test-0513\payload\Install-SavLinkPrerequisites.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "SavLink-EthernetFallback.ps1"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "Install-SavLinkPrerequisites.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "prerequisites\winfsp-2.2.26323.msi"; DestDir: "{tmp}"; Flags: dontcopy

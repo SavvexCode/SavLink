@@ -25,6 +25,7 @@
 #include <QHBoxLayout>
 #include <QGridLayout>
 #include <QTimer>
+#include <QSet>
 #include <QStatusBar>
 #include <QMessageBox>
 #include <QFile>
@@ -122,6 +123,10 @@ public:
         QSettings settings;
         if (settings.value(QStringLiteral("network/autoListenForPairing"), false).toBool())
             QTimer::singleShot(700, this, [this] { startWindowsPairingListener(); });
+        auto* presenceTimer = new QTimer(this);
+        connect(presenceTimer, &QTimer::timeout, this, [this] { checkPresence(); });
+        presenceTimer->start(12000);
+        QTimer::singleShot(1500, this, [this] { checkPresence(); });
     }
 
 protected:
@@ -168,6 +173,41 @@ private:
     bool pairingApprovalPrompted{};
     bool ethernetFallbackActive{};
     QTimer* pollTimer{};
+    QProcess* presenceProcess{};
+    QSet<QString> onlineIds;
+
+    // Listens for a few seconds; a trusted device counts as online while it announces itself.
+    void checkPresence() {
+        if (presenceProcess) return;
+        const auto node = appDir / L"savlink-node.exe";
+        presenceProcess = new QProcess(this);
+        presenceProcess->setProgram(QString::fromStdWString(node.wstring()));
+        presenceProcess->setArguments({QStringLiteral("--discover"), QStringLiteral("5")});
+        presenceProcess->setWorkingDirectory(QString::fromStdWString(projectDir.wstring()));
+        presenceProcess->setProcessChannelMode(QProcess::MergedChannels);
+        connect(presenceProcess, &QProcess::finished, this, [this](int code, QProcess::ExitStatus) {
+            const QString output = QString::fromUtf8(presenceProcess->readAll());
+            presenceProcess->deleteLater();
+            presenceProcess = nullptr;
+            if (code != 0) return;
+            static const QRegularExpression found(QStringLiteral("\\(device ID: ([0-9a-f]{32})\\)"));
+            onlineIds.clear();
+            auto matches = found.globalMatch(output);
+            while (matches.hasNext()) onlineIds.insert(matches.next().captured(1));
+            for (int i = 0; i < deviceList->count() && i < static_cast<int>(peers.size()); ++i) {
+                const auto& peer = peers[static_cast<size_t>(i)];
+                deviceList->item(i)->setText(displayName(peer) + QStringLiteral("\n") + presenceText(peer.device_id));
+            }
+        });
+        presenceProcess->start();
+    }
+
+    QString presenceText(const std::string& id) {
+        const int running = sessionIndex(id);
+        if (running >= 0)
+            return QStringLiteral("CONNECTED  |  %1").arg(QString::fromStdWString(sessions[static_cast<size_t>(running)].drive));
+        return onlineIds.contains(QString::fromStdString(id)) ? QStringLiteral("ONLINE") : QStringLiteral("OFFLINE");
+    }
     QListWidget* deviceList{};
     QLabel* selectedName{};
     QLabel* selectedId{};
@@ -723,8 +763,9 @@ private:
         layout->addStretch();
 
         auto* note = new QLabel(QStringLiteral(
-            "Security note: SavLink's authenticated LAN server verifies trusted device identities. "
-            "Saved folders remain in this manager after closing SavLink; active sharing stops when the window closes."));
+            "Bidirectional access: you can keep this PC sharing its selected folder while mounting a paired PC from the Devices page. "
+            "Both directions run independently; neither side has to stop sharing to browse the other PC. "
+            "Security: SavLink verifies trusted device identities. Active sharing stops when this window closes."));
         note->setObjectName(QStringLiteral("muted"));
         note->setWordWrap(true);
         layout->addWidget(note);
@@ -1333,10 +1374,7 @@ private:
             const auto& peer = peers[i];
             auto* item = new QListWidgetItem;
             const QString name = displayName(peer);
-            const int running = sessionIndex(peer.device_id);
-            const QString state = running >= 0
-                ? QStringLiteral("CONNECTED  |  %1").arg(QString::fromStdWString(sessions[static_cast<size_t>(running)].drive))
-                : QStringLiteral("PAIRED  |  READY TO CONNECT");
+            const QString state = presenceText(peer.device_id);
             item->setText(name + QStringLiteral("\n") + state);
             item->setSizeHint(QSize(180, 68));
             deviceList->addItem(item);

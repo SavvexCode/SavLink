@@ -259,9 +259,8 @@ std::vector<std::uint8_t> random_nonce()
     return bytes;
 }
 
-std::string fingerprint(const std::string& public_key_hex)
+std::string sha256_hex(const std::vector<std::uint8_t>& key)
 {
-    const auto key=unhex(public_key_hex,65);
     std::array<std::uint8_t,32> digest{};
 #ifdef _WIN32
     BCRYPT_ALG_HANDLE alg{}; BCRYPT_HASH_HANDLE hash{};
@@ -281,34 +280,70 @@ std::string fingerprint(const std::string& public_key_hex)
     return hex(std::vector<std::uint8_t>(digest.begin(),digest.end()));
 }
 
-struct Hello { std::string id, key, nonce; };
+std::string fingerprint(const std::string& public_key_hex) { return sha256_hex(unhex(public_key_hex,65)); }
+std::string sha256_text(const std::string& text) { return sha256_hex({text.begin(),text.end()}); }
+
+// Protocol 2: the listener commits to its nonce before seeing the other one, so
+// nobody in the middle can steer both screens to the same 6-digit code.
+struct Hello { std::string id, key, nonce, name; };
+
+std::string clean_name(std::string value)
+{
+    for (char& c : value) if (c == '|' || static_cast<unsigned char>(c) < 32) c = ' ';
+    if (value.size() > 48) value.resize(48);
+    return value.empty() ? "Computer" : value;
+}
+
+std::string computer_name()
+{
+#ifdef _WIN32
+    wchar_t wide[256]{};
+    DWORD size = 256;
+    if (GetComputerNameExW(ComputerNamePhysicalDnsHostname, wide, &size)) {
+        char utf8[768]{};
+        if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, sizeof(utf8), nullptr, nullptr) > 0)
+            return clean_name(utf8);
+    }
+    return "Computer";
+#else
+    char buffer[256]{};
+    return gethostname(buffer, sizeof(buffer) - 1) == 0 ? clean_name(buffer) : "Computer";
+#endif
+}
 
 Hello local_hello()
 {
     auto identity=savlink::identity::load_or_create_identity();
-    return {identity.device_id,identity.signing_public_key_hex,hex(random_nonce())};
+    return {identity.device_id,identity.signing_public_key_hex,hex(random_nonce()),computer_name()};
 }
-std::string hello_line(const Hello& h) { return "HELLO|1|"+h.id+"|"+h.key+"|"+h.nonce; }
+// third = nonce commitment (listener) or nonce (connecting side)
+std::string hello_line(const Hello& h,const std::string& third) { return "HELLO|2|"+h.id+"|"+h.key+"|"+third+"|"+h.name; }
 Hello parse_hello(const std::string& line)
 {
     auto p=split(line);
-    if (p.size()!=5 || p[0]!="HELLO" || p[1]!="1" || p[2].size()!=32 || p[3].size()!=130 || p[4].size()!=64)
-        throw std::runtime_error("Peer sent an invalid pairing identity");
+    if (p.size()!=6 || p[0]!="HELLO" || p[1]!="2" || p[2].size()!=32 || p[3].size()!=130 || p[4].size()!=64 || p[5].size()>48)
+        throw std::runtime_error("The other device uses a different SavLink version. Update both and try again.");
     (void)unhex(p[3],65); (void)unhex(p[4],32);
-    return {p[2],p[3],p[4]};
+    return {p[2],p[3],p[4],clean_name(p[5])};
 }
 std::string transcript(const Hello& server,const Hello& client)
 {
-    return "SAVLINK-PAIRING-TRANSCRIPT/1\nSERVER|"+server.id+"|"+server.key+"|"+server.nonce+
-           "\nCLIENT|"+client.id+"|"+client.key+"|"+client.nonce+"\n";
+    return "SAVLINK-PAIRING-TRANSCRIPT/2\nSERVER|"+server.id+"|"+server.key+"|"+server.nonce+"|"+server.name+
+           "\nCLIENT|"+client.id+"|"+client.key+"|"+client.nonce+"|"+client.name+"\n";
+}
+void show_code(const std::string& data)
+{
+    const auto value = std::stoul(sha256_text(data).substr(0,8), nullptr, 16) % 1000000UL;
+    char code[8]{};
+    std::snprintf(code, sizeof(code), "%06lu", static_cast<unsigned long>(value));
+    std::cout << "\nPairing code: " << code << "\nCheck that both screens show this same code.\n";
 }
 bool approve(const char* role,const Hello& peer)
 {
     const auto fp=fingerprint(peer.key);
-    std::cout << "\nPairing request from "<<role<<" device\n";
+    std::cout << "Pairing request from "<<peer.name<<" ("<<role<<" device)\n";
     std::cout << "Device ID: "<<peer.id<<"\n";
     std::cout << "SHA-256 fingerprint: "<<fp<<"\n";
-    std::cout << "Compare this fingerprint through a trusted channel if possible.\n";
     std::cout << "Approve and trust this device? Type YES: ";
     std::string answer;
     std::getline(std::cin,answer);
@@ -317,7 +352,7 @@ bool approve(const char* role,const Hello& peer)
 void save_peer(const Hello& peer)
 {
     savlink::trust::trust_peer(peer.id, fingerprint(peer.key), peer.key,
-                               "peer-" + peer.id.substr(0, 8));
+                               peer.name);
 }
 void send_decision(Socket s,bool yes) { send_line(s,yes?"APPROVE|YES":"APPROVE|NO"); }
 bool receive_decision(Socket s)
@@ -344,9 +379,10 @@ void server_session(Socket s)
     pairing_diagnostic_log("server pairing protocol started");
     set_timeout(s);
     const Hello server=local_hello();
-    send_line(s,hello_line(server));
+    send_line(s,hello_line(server,sha256_text(server.nonce)));
     const Hello client=parse_hello(receive_line(s));
     if (client.id==server.id) throw std::runtime_error("Cannot pair a device with itself");
+    send_line(s,"REVEAL|"+server.nonce);
     const auto data=transcript(server,client);
     const auto client_sig=split(receive_line(s));
     if (client_sig.size()!=2 || client_sig[0]!="SIGNATURE") throw std::runtime_error("Missing client signature");
@@ -354,6 +390,7 @@ void server_session(Socket s)
     pairing_diagnostic_log("server verified peer cryptographic identity proof");
     send_line(s,"SIGNATURE|"+sign_local(data));
     std::cout<<"Peer identity proof verified.\n";
+    show_code(data);
     const bool local_ok=approve("remote",client);
     send_decision(s,local_ok);
     const bool remote_ok=receive_decision(s);
@@ -374,10 +411,15 @@ void client_session(Socket s)
 {
     pairing_diagnostic_log("client pairing protocol started");
     set_timeout(s);
-    const Hello server=parse_hello(receive_line(s));
+    Hello server=parse_hello(receive_line(s));
+    const std::string commitment=server.nonce;
     const Hello client=local_hello();
     if (client.id==server.id) throw std::runtime_error("Cannot pair a device with itself");
-    send_line(s,hello_line(client));
+    send_line(s,hello_line(client,client.nonce));
+    const auto reveal=split(receive_line(s));
+    if (reveal.size()!=2 || reveal[0]!="REVEAL" || sha256_text(reveal[1])!=commitment)
+        throw std::runtime_error("Pairing check failed; nothing was trusted");
+    server.nonce=reveal[1];
     const auto data=transcript(server,client);
     send_line(s,"SIGNATURE|"+sign_local(data));
     const auto server_sig=split(receive_line(s));
@@ -385,9 +427,10 @@ void client_session(Socket s)
     verify_peer_signature(server,data,server_sig[1]);
     pairing_diagnostic_log("client verified peer cryptographic identity proof");
     std::cout<<"Peer identity proof verified.\n";
-    const bool server_ok=receive_decision(s);
+    show_code(data);
     const bool local_ok=approve("server",server);
     send_decision(s,local_ok);
+    const bool server_ok=receive_decision(s);
     pairing_diagnostic_log(std::string("client pairing approval decisions remote=") +
         (server_ok ? "approved" : "rejected") + " local=" +
         (local_ok ? "approved" : "rejected"));

@@ -1,11 +1,11 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $build = Join-Path $repo 'build-ethernet-qt1310'
-$staging = Join-Path $repo 'dist\windows\test-0511'
+$staging = Join-Path $repo 'dist\windows\test-0513'
 $payload = Join-Path $staging 'payload'
 $bin = Join-Path $payload 'bin'
 $readmePath = Join-Path $staging 'README-INSTALL.txt'
-$outFile = Join-Path $staging 'SavLink-Windows-Setup-0.5.11-WinFsp-Diagnostics.exe'
+$outFile = Join-Path $staging 'SavLink-Windows-Setup-0.5.13-Endpoint-Fix.exe'
 $windeploy = 'C:\Users\user\Qt\6.8.3\mingw_64\bin\windeployqt.exe'
 $isccCandidates = @(
   "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
@@ -60,14 +60,14 @@ foreach ($name in $deployedRuntime) {
 }
 
 $readme = @'
-SavLink for Windows 0.5.11 WinFsp Diagnostics Test Build
+SavLink for Windows 0.5.13 Endpoint Fix Test Build
 ========================================
 
-This is a separately staged Windows test build compiled from the current SavLink source tree. Gaming Mode uses 4 MiB read/cache blocks and a 512 MiB cache; Normal Mode retains its 512 KiB blocks and 64 MiB cache. The Gaming Mode preference is selected on the remote PC and applies to newly created mounts. Install this same build on both PCs.
+This Windows test build supports simultaneous sharing and mounting: each PC can share a local folder while mounting the paired PC. Both directions use independent processes and authenticated sessions. Gaming Mode uses 4 MiB read/cache blocks and a 512 MiB cache; Normal Mode retains its 512 KiB blocks and 64 MiB cache. Install this same build on both PCs.
 
 Install
 -------
-Run SavLink-Windows-Setup-0.5.11-WinFsp-Diagnostics.exe. SavLink is installed per user; Windows requests administrator approval only for WinFsp system components and local-network firewall rules.
+Run SavLink-Windows-Setup-0.5.13-Endpoint-Fix.exe. SavLink is installed per user; Windows requests administrator approval only for WinFsp system components and local-network firewall rules.
 
 Prerequisites
 -------------
@@ -107,6 +107,6 @@ New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 $installCopy = Join-Path $installDir (Split-Path $outFile -Leaf)
 Copy-Item $outFile $installCopy -Force
 
-Write-Host "WinFsp Diagnostics installer created: $installCopy"
+Write-Host "Bidirectional installer created: $installCopy"
 Write-Host "SHA256: $((Get-FileHash $installCopy -Algorithm SHA256).Hash)"
 Write-Host "Size: $((Get-Item $installCopy).Length) bytes"

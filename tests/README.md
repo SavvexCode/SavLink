@@ -1,5 +1,7 @@
 # Tests
 
-Automated tests live here. The initial CMake test checks that the executable starts and reports its version.
+Automated tests cover startup, interfaces, discovery, identity, protocol validation, filesystem permissions, and Windows mount behavior.
 
-As the project grows, tests will cover interface enumeration, discovery message parsing, peer state changes, protocol validation, permissions, interrupted transfers, and cross-platform behavior.
+The Windows `authenticated_filesystem_loopback` end-to-end test also verifies bidirectional operation: two isolated SavLink device processes run share listeners simultaneously, then initiate authenticated filesystem clients in opposite directions at the same time. Both transfers must complete with the expected bytes. This guards against regressions in concurrent host-and-client operation.
+
+The loopback test validates the secure share/client layer. A physical two-PC test is still required to validate simultaneous WinFsp drive mounts, real network adapters, and measured resource use on actual hardware.

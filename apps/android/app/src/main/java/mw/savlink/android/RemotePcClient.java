@@ -10,15 +10,19 @@ import java.util.*;
 
 /** Authenticated, read-only client for a Windows SavLink share. */
 final class RemotePcClient implements Closeable {
-    static final int PORT=45822, MAX=4*1024*1024, CHUNK=1024*1024;
+    static final int PORT=45822, MAX=4*1024*1024, CHUNK=4*1024*1024;
     static final int LIST=10, STAT=11, OPEN=12, READ=13, CLOSE=20;
     private static final String EXPORTER="EXPERIMENTAL-SAVLINK-SESSION-AUTH-v1";
     private final AndroidIdentity identity;
-    private final SSLSocket socket;
-    private final DataInputStream in;
-    private final DataOutputStream out;
+    private SSLSocket socket;
+    private DataInputStream in;
+    private DataOutputStream out;
+    private final String host, expectedId;
+    private final int port;
+    private boolean broken;
+    private long generation=0;
     private long nextRequest=1;
-    private boolean closed;
+    private volatile boolean closed;
 
     static final class Entry {
         final String name; final boolean directory; final long size;
@@ -26,7 +30,12 @@ final class RemotePcClient implements Closeable {
     }
 
     RemotePcClient(AndroidIdentity identity,String host,int port,String expectedId) throws Exception {
-        this.identity=identity;
+        this.identity=identity; this.host=host; this.port=port; this.expectedId=expectedId;
+        connect();
+    }
+
+    private void connect() throws IOException {
+      try {
         TrustManager[] trust={new X509TrustManager(){
             public java.security.cert.X509Certificate[] getAcceptedIssuers(){return new java.security.cert.X509Certificate[0];}
             public void checkClientTrusted(java.security.cert.X509Certificate[] c,String a){}
@@ -42,6 +51,12 @@ final class RemotePcClient implements Closeable {
         in=new DataInputStream(new BufferedInputStream(socket.getInputStream()));
         out=new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
         authenticate(expectedId);
+        broken=false; generation++;
+      } catch(Exception e) {
+        if(socket!=null)try{socket.close();}catch(Exception ignored){}
+        broken=true;
+        throw e instanceof IOException?(IOException)e:new IOException(e.getMessage(),e);
+      }
     }
 
     private void authenticate(String expectedId) throws Exception {
@@ -101,22 +116,40 @@ final class RemotePcClient implements Closeable {
     }
     synchronized long openRead(String path)throws IOException{
         ByteArrayOutputStream b=new ByteArrayOutputStream();DataOutputStream d=new DataOutputStream(b);
-        writeString(d,path);d.writeByte(1);d.writeByte(0);
+        byte[] name=path.replace('\\','/').getBytes(StandardCharsets.UTF_8);
+        if(name.length>65535)throw new IOException("Path is too long");
+        d.writeShort(name.length);d.write(name);d.writeByte(1);d.writeByte(0);
         byte[] p=call(OPEN,b.toByteArray());if(p.length!=8)throw new IOException("Invalid file handle response.");
-        return new DataInputStream(new ByteArrayInputStream(p)).readLong();
+        return (generation<<32)|new DataInputStream(new ByteArrayInputStream(p)).readLong();
     }
     synchronized byte[] read(long handle,long offset,int length)throws IOException{
         if(length<0||length>CHUNK)throw new IOException("Invalid read size");
         ByteArrayOutputStream b=new ByteArrayOutputStream(20);DataOutputStream d=new DataOutputStream(b);
-        d.writeLong(handle);d.writeLong(offset);d.writeInt(length);
+        if(broken||(handle>>>32)!=generation)throw new IOException("Connection was reset; open the file again");
+        d.writeLong(handle&0xffffffffL);d.writeLong(offset);d.writeInt(length);
         return call(READ,b.toByteArray());
     }
     synchronized void closeHandle(long handle)throws IOException{
-        ByteArrayOutputStream b=new ByteArrayOutputStream(8);new DataOutputStream(b).writeLong(handle);
+        if(broken||(handle>>>32)!=generation)return;
+        ByteArrayOutputStream b=new ByteArrayOutputStream(8);new DataOutputStream(b).writeLong(handle&0xffffffffL);
         call(CLOSE,b.toByteArray());
     }
+    private static final class Refused extends IOException { Refused(String m){super(m);} }
+
     private byte[] call(int opcode,byte[] payload)throws IOException{
         if(closed)throw new IOException("Connection is closed.");
+        boolean safe=opcode==LIST||opcode==STAT||opcode==OPEN;
+        for(int attempt=0;;attempt++){
+            if(broken){ if(!safe)throw new IOException("Connection was reset; open the file again"); connect(); }
+            try { return exchange(opcode,payload); }
+            catch(Refused e){ throw e; }
+            catch(IOException e){
+                broken=true; try{socket.close();}catch(Exception ignored){}
+                if(closed||!safe||attempt>0)throw e;
+            }
+        }
+    }
+    private byte[] exchange(int opcode,byte[] payload)throws IOException{
         if(payload.length>MAX)throw new IOException("Request is too large.");
         long request=nextRequest++;
         out.write(new byte[]{'S','V','L','K'});out.writeShort(1);out.writeShort(opcode);
@@ -128,7 +161,7 @@ final class RemotePcClient implements Closeable {
         int responseOp=u16(h,6);long responseId=u64(h,12);long n=u32(h,20);
         if(responseId!=request||n>MAX)throw new IOException("Unexpected SavLink response.");
         byte[] response=new byte[(int)n];in.readFully(response);
-        if(responseOp==101)throw new IOException(new String(response,StandardCharsets.UTF_8));
+        if(responseOp==101)throw new Refused(new String(response,StandardCharsets.UTF_8));
         if(responseOp!=100)throw new IOException("Unsupported SavLink response.");
         return response;
     }
@@ -136,7 +169,11 @@ final class RemotePcClient implements Closeable {
     private static long u32(byte[] b,int p){return ((long)(b[p]&255)<<24)|((long)(b[p+1]&255)<<16)|((long)(b[p+2]&255)<<8)|(b[p+3]&255L);}
     private static long u64(byte[] b,int p){long v=0;for(int i=0;i<8;i++)v=(v<<8)|(b[p+i]&255L);return v;}
 
-    @Override public synchronized void close(){
-        if(closed)return;closed=true;try{socket.close();}catch(Exception ignored){}
+    boolean isBroken(){return broken||closed;}
+    // Not synchronized: closing must be able to interrupt a request that is waiting.
+    @Override public void close(){
+        if(closed)return;closed=true;
+        final SSLSocket s=socket;
+        new Thread(()->{try{s.close();}catch(Exception ignored){}},"SavLink-Close").start();
     }
 }

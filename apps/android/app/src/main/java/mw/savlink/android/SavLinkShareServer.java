@@ -208,6 +208,10 @@ final class SavLinkShareServer {
     private byte[] dispatchInternal(SessionState session,int op,byte[] p) throws Exception {
         Reader r=new Reader(p); Writer w=new Writer();
         if(op==OP_WRITE||op==OP_MKDIR||op==OP_RENAME||op==OP_REMOVE||op==OP_FLUSH) requireWritable();
+        if(FullStorage.enabled(context)) {
+            byte[] done=fullStorage(session,op,r,p);
+            if(done!=null) return done;
+        }
         switch(op) {
         case OP_LIST: {
             String path=new String(p,StandardCharsets.UTF_8);
@@ -425,6 +429,46 @@ final class SavLinkShareServer {
             if(len==0) throw new IOException("Invalid lock range"); needHandle(session,h); return w.bytes();
         }
         default: throw new IOException("Unsupported SavLink operation "+op);
+        }
+    }
+
+    // Path operations on the whole storage. READ, WRITE, FLUSH and CLOSE use the normal code.
+    private byte[] fullStorage(SessionState session,int op,Reader r,byte[] p) throws Exception {
+        Writer w=new Writer();
+        switch(op) {
+        case OP_LIST: {
+            java.io.File[] children=FullStorage.existing(new String(p,StandardCharsets.UTF_8)).listFiles();
+            if(children==null) throw new IOException("Access denied: folder cannot be listed");
+            w.u32(children.length);
+            for(java.io.File f:children) { w.string16(f.getName()); w.u8(f.isDirectory()?1:0); w.u64(f.isDirectory()?0:f.length()); }
+            return w.bytes();
+        }
+        case OP_STAT: {
+            java.io.File f=FullStorage.existing(r.string());
+            w.u8(f.isDirectory()?1:0); w.u64(f.isDirectory()?0:f.length()); w.u64(f.lastModified()*1000000L); w.u32(0);
+            return w.bytes();
+        }
+        case OP_OPEN: {
+            String path=r.string(); int access=r.u8(), create=r.u8(); r.done();
+            if(access<1||access>3||create>4) throw new IOException("Invalid OPEN mode");
+            if(access!=1) requireWritable();
+            java.io.File f=FullStorage.resolve(path);
+            if(!f.exists()) {
+                if(create==0||create==4) throw new FileNotFoundException("File not found: "+path);
+                requireWritable();
+                if(!f.createNewFile()) throw new IOException("Could not create file");
+            } else if(create==1) throw new IOException("File already exists: "+path);
+            if(f.isDirectory()) throw new IOException("Cannot OPEN a directory as a file");
+            ParcelFileDescriptor fd=ParcelFileDescriptor.open(f,access==1?ParcelFileDescriptor.MODE_READ_ONLY:ParcelFileDescriptor.MODE_READ_WRITE);
+            if(create==2||create==4) { requireWritable(); Os.ftruncate(fd.getFileDescriptor(),0); }
+            long handle=session.nextHandle++;
+            session.handles.put(handle,fd); session.handleUris.put(handle,Uri.fromFile(f));
+            w.u64(handle); return w.bytes();
+        }
+        case OP_MKDIR: { String path=r.string(); r.done(); FullStorage.mkdir(path); return w.bytes(); }
+        case OP_RENAME: { String from=r.string(),to=r.string(); int replace=r.u8(); r.done(); FullStorage.rename(from,to,replace==1); return w.bytes(); }
+        case OP_REMOVE: { String path=r.string(); int recursive=r.u8(); r.done(); FullStorage.remove(path,recursive==1); return w.bytes(); }
+        default: return null;
         }
     }
 

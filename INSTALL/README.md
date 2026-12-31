@@ -1,10 +1,10 @@
-﻿# SavLink installation packages
+# SavLink installation packages
 
-## Windows â€” 0.5.11 WinFsp Diagnostics Test Build
+## Windows â€” 0.5.13 Endpoint Fix Test Build
 
-**SavLink-Windows-Setup-0.5.11-WinFsp-Diagnostics.exe**
+**SavLink-Windows-Setup-0.5.13-Endpoint-Fix.exe**
 
-Install this same build on both Windows PCs for the direct-Ethernet and secure-session tests. It retains the Gaming Mode 4 MiB read-block upgrade (Normal Mode remains at 512 KiB) and adds always-on WinFsp startup diagnostics to the mount-worker log. The diagnostics identify the startup stage, record exact NTSTATUS results for WinFsp operations, report exceptions, and include the final service-host exit code in decimal and hexadecimal. Gaming Mode is selected on the remote PC and applies to newly created mounts. This is an experimental test build, not a production release. It installs separately from the regular SavLink application.
+Install this same build on both Windows PCs for the direct-Ethernet and secure-session tests. It retains the Gaming Mode 4 MiB read-block upgrade (Normal Mode remains at 512 KiB), adds always-on WinFsp startup diagnostics, and clarifies simultaneous bidirectional share-and-mount operation. Gaming Mode is selected on the remote PC and applies to newly created mounts. The mount endpoint fix separates the pairing/discovery endpoint (45823) from the authenticated filesystem share endpoint (45825), preventing the mount worker from attempting a TLS filesystem handshake against the pairing listener. Both PCs must run this build. This is an experimental test build, not a production release. It installs separately from the regular SavLink application.
 
 After testing, collect the following logs from each PC:
 
@@ -24,10 +24,10 @@ This is a test APK. Physical-device interoperability and all Android pairing wor
 ## Testing notes
 
 - Windows package: 64-bit.
-- WinFsp startup diagnostics: look for `[WinFspStartup]` entries in the mount worker log `savlink-S.log`.
-- Install the same Windows 0.5.11 WinFsp Diagnostics build on both PCs.
+- WinFsp startup diagnostics: look for `[WinFspStartup]` entries in the mount worker log `savlink-S.log` beside the installed application.
+- Install the same Windows 0.5.13 Endpoint Fix build on both PCs.
 - For the read-size comparison, unmount and remount after changing Gaming Mode; the setting applies to new mounts.
 - Gaming Mode uses 4 MiB cache blocks and a 512 MiB cache; Normal Mode retains 512 KiB blocks and its 64 MiB cache.
 - Verify the displayed device fingerprint before approving a pairing request.
-- Direct Ethernet and physical two-PC file transfer still require real-device validation.
+- Automated loopback tests now verify simultaneous share listeners and authenticated transfers in both directions. Physical two-PC WinFsp mounts and performance still require real-device validation.
 - Do not use experimental builds for sensitive data or treat them as production releases.
