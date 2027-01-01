@@ -485,7 +485,8 @@ namespace savlink::pairing
             std::to_string(port) + " scope=" + (allow_lan ? "LAN" : "loopback"));
         std::cout<<"SavLink pairing listener waiting on "
                  <<(allow_lan ? "all network interfaces" : "127.0.0.1")
-                 <<":"<<port<<(allow_lan ? " (LAN mode; explicit pairing approval required)\n" : " (loopback only)\n");
+                 <<":"<<port<<(allow_lan ? " (LAN mode; explicit pairing approval required)\n" : " (loopback only)\n")
+                 << std::flush;
         sockaddr_in peer{};
 #ifdef _WIN32
         int length=sizeof(peer);

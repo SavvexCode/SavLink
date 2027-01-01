@@ -25,6 +25,8 @@ import java.util.concurrent.ConcurrentHashMap;
 final class SavLinkShareServer {
     interface Status { void update(String text); }
     private static final int PORT=45825, HEADER=24, MAX=4*1024*1024, CHUNK=1024*1024;
+    // A Windows mount opens several authenticated filesystem sessions; leave room for two mounts.
+    private static final int MAX_CLIENTS=16;
     private static final String EXPORTER="EXPERIMENTAL-SAVLINK-SESSION-AUTH-v1";
     private static final int OP_LIST=10, OP_STAT=11, OP_OPEN=12, OP_READ=13, OP_WRITE=14,
         OP_MKDIR=16, OP_RENAME=17, OP_REMOVE=18, OP_FLUSH=19, OP_CLOSE=20, OP_LOCK=21, OP_UNLOCK=22;
@@ -78,7 +80,12 @@ final class SavLinkShareServer {
                 status.update("Phone share server listening on port "+PORT);
                 while(running) {
                     SSLSocket client=(SSLSocket)server.accept();
-                    if(clients.size()>=8) { try { client.close(); } catch(Exception ignored) {} continue; }
+                    if(clients.size()>=MAX_CLIENTS) {
+                        Log.w("SavLinkShare","Connection limit reached; rejecting additional client (limit="+MAX_CLIENTS+")");
+                        status.update("Share server is at connection capacity ("+MAX_CLIENTS+"). Close an unused mount and retry.");
+                        try { client.close(); } catch(Exception ignored) {}
+                        continue;
+                    }
                     clients.add(client);
                     new Thread(() -> serve(client), "SavLink-Share-Client").start();
                 }

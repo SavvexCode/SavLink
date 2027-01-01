@@ -171,6 +171,7 @@ private:
     QString pairingOutput;
     QString pairingListenerOutput;
     bool pairingApprovalPrompted{};
+    bool pairingListenerReady{};
     bool ethernetFallbackActive{};
     QTimer* pollTimer{};
     QProcess* presenceProcess{};
@@ -196,16 +197,17 @@ private:
             while (matches.hasNext()) onlineIds.insert(matches.next().captured(1));
             for (int i = 0; i < deviceList->count() && i < static_cast<int>(peers.size()); ++i) {
                 const auto& peer = peers[static_cast<size_t>(i)];
-                deviceList->item(i)->setText(displayName(peer) + QStringLiteral("\n") + presenceText(peer.device_id));
+                deviceList->item(i)->setText(displayName(peer).toUpper() + QStringLiteral("\n") + presenceText(peer.device_id));
             }
         });
         presenceProcess->start();
     }
 
     QString presenceText(const std::string& id) {
-        const int running = sessionIndex(id);
-        if (running >= 0)
-            return QStringLiteral("CONNECTED  |  %1").arg(QString::fromStdWString(sessions[static_cast<size_t>(running)].drive));
+        const int running = sessionCount(id);
+        if (running > 0)
+            return QStringLiteral("CONNECTED  |  %1 drive(s): %2")
+                .arg(running).arg(mountedDriveSummary(id));
         return onlineIds.contains(QString::fromStdString(id)) ? QStringLiteral("ONLINE") : QStringLiteral("OFFLINE");
     }
     QListWidget* deviceList{};
@@ -236,6 +238,7 @@ private:
     QPushButton* chooseFolderButton{};
     QPushButton* startShareButton{};
     QPushButton* stopShareButton{};
+    QPushButton* listenPairingButton{};
 
     QString activeId() const {
         const int row = deviceList ? deviceList->currentRow() : -1;
@@ -247,6 +250,19 @@ private:
         for (size_t i = 0; i < sessions.size(); ++i)
             if (sessions[i].id == id) return static_cast<int>(i);
         return -1;
+    }
+
+    int sessionCount(const std::string& id) const {
+        return static_cast<int>(std::count_if(sessions.begin(), sessions.end(),
+            [&id](const MountSession& session) { return session.id == id; }));
+    }
+
+    QString mountedDriveSummary(const std::string& id) const {
+        QStringList drives;
+        for (const auto& session : sessions)
+            if (session.id == id && !session.drive.empty())
+                drives << QString::fromStdWString(session.drive);
+        return drives.join(QStringLiteral(", "));
     }
 
     bool driveInUse(wchar_t letter) const {
@@ -623,11 +639,15 @@ private:
             QLabel#eyebrow { color:#7F93AE;font-size:11px;font-weight:700;letter-spacing:1px; }
             QPushButton#navButton { text-align:left;padding:0 15px;border:0;border-radius:9px;color:#9AAAC0;background:transparent;font-weight:600; }
             QPushButton#navButton:hover { background:#172438;color:#EAF1FC; }
-            QPushButton#navButton:checked { background:#18352F;color:#9BE6D2;border:1px solid #2D6255; }
+            QPushButton#navButton:checked { background:#1A3150;color:#8DBBFF;border:1px solid #315B91; }
             QPushButton#primaryButton { background:#397FE8;border:1px solid #4C8FF5;border-radius:9px;color:white;font-weight:700;padding:0 16px; }
             QPushButton#primaryButton:hover { background:#4A8CF0; }
             QPushButton#secondaryButton { background:#1B293B;border:1px solid #2B3D56;border-radius:9px;color:#DCE6F5;font-weight:600;padding:0 16px; }
             QPushButton#secondaryButton:hover { background:#24364D; }
+            QPushButton#activeButton { background:#246B49;border:1px solid #3A9A69;border-radius:9px;color:#E9FFF2;font-weight:700;padding:0 16px; }
+            QPushButton#activeButton:hover { background:#2C8057; }
+            QCheckBox { background:transparent; spacing:9px; color:#DCE6F5; }
+            QCheckBox::indicator { width:16px;height:16px; }
             QLineEdit,QComboBox { background:#0E1724;border:1px solid #2B3B52;border-radius:8px;padding:9px 11px;color:#EAF1FC;selection-background-color:#397FE8; }
             QLineEdit:focus,QComboBox:focus { border:1px solid #5596F5; }
             QListWidget { background:transparent;border:0;outline:0; }
@@ -752,7 +772,7 @@ private:
         actions->addWidget(chooseFolderButton);
         actions->addWidget(removeFolderButton);
         actions->addWidget(startShareButton);
-        actions->addWidget(stopShareButton);
+        stopShareButton->hide();
         actions->addStretch();
         panelLayout->addLayout(actions);
 
@@ -813,8 +833,9 @@ private:
             shareFolderLabel->setText(selectedShareFolder.isEmpty() ? QStringLiteral("No folder selected") : selectedShareFolder);
             startShareButton->setEnabled(!selectedShareFolder.isEmpty() && !shareSession.process);
         });
-        connect(startShareButton, &QPushButton::clicked, this, [this] { startSharing(); });
-        connect(stopShareButton, &QPushButton::clicked, this, [this] { stopSharing(true); });
+        connect(startShareButton, &QPushButton::clicked, this, [this] {
+            if (shareSession.process) stopSharing(true); else startSharing();
+        });
         startShareButton->setEnabled(!selectedShareFolder.isEmpty());
         stopShareButton->setEnabled(false);
         return page;
@@ -877,8 +898,11 @@ private:
         shareFolderLabel->setText(QString::fromStdWString(root.wstring()));
         shareStateLabel->setText(QStringLiteral("Starting read only share  |  TCP port 45825"));
         chooseFolderButton->setEnabled(false);
-        startShareButton->setEnabled(false);
-        stopShareButton->setEnabled(true);
+        // Keep the button neutral while the listener is still initializing.
+        // It turns green only after pollSharing observes the server-ready marker.
+        updateToggleButton(startShareButton, QStringLiteral("Starting sharing..."), false);
+        startShareButton->setEnabled(true);
+        stopShareButton->setEnabled(false);
         setStatus(QStringLiteral("Starting the sharing service. Waiting for it to become ready..."));
     }
 
@@ -896,7 +920,7 @@ private:
             ? QStringLiteral("No folder selected") : selectedShareFolder);
         if (shareStateLabel) shareStateLabel->setText(QStringLiteral("Not sharing"));
         if (chooseFolderButton) chooseFolderButton->setEnabled(true);
-        if (startShareButton) startShareButton->setEnabled(!selectedShareFolder.isEmpty());
+        if (startShareButton) { updateToggleButton(startShareButton, QStringLiteral("Start sharing"), false); startShareButton->setEnabled(!selectedShareFolder.isEmpty()); }
         if (stopShareButton) stopShareButton->setEnabled(false);
         if (updateStatus) setStatus(QStringLiteral("Folder sharing stopped."));
     }
@@ -910,6 +934,7 @@ private:
                     const QString output = QString::fromUtf8(diagnostic.readAll());
                     if (output.contains(QStringLiteral("Accepting up to 16 concurrent authenticated client sessions."))) {
                         shareStateLabel->setText(QStringLiteral("Sharing active  |  TCP port 45825"));
+                        updateToggleButton(startShareButton, QStringLiteral("Sharing active - Stop"), true);
                         setStatus(QStringLiteral("Your selected folder is now shared with trusted devices."));
                     }
                 }
@@ -933,6 +958,7 @@ private:
                 : QStringLiteral("Sharing could not stay active\n%1").arg(detail.isEmpty()
                     ? QStringLiteral("See the SavLink diagnostic log.") : detail));
             chooseFolderButton->setEnabled(true);
+            updateToggleButton(startShareButton, QStringLiteral("Start sharing"), false);
             startShareButton->setEnabled(!selectedShareFolder.isEmpty());
             stopShareButton->setEnabled(false);
             setStatus(cleanExit ? QStringLiteral("Sharing server stopped.")
@@ -953,22 +979,23 @@ private:
         subtitle->setObjectName(QStringLiteral("muted"));
         titleBox->addWidget(subtitle);
         top->addLayout(titleBox); top->addStretch();
-        auto* pairPc = actionButton(QStringLiteral("Pair with a PC"), true);
+        auto* pairPc = actionButton(QStringLiteral("Pair with a PC"));
         connect(pairPc, &QPushButton::clicked, this, [this] { startPcPairing(); });
         top->addWidget(pairPc, 0, Qt::AlignVCenter);
         auto* pairPhone = actionButton(QStringLiteral("Pair with Android"));
         connect(pairPhone, &QPushButton::clicked, this, [this] { startAndroidPairing(); });
         top->addWidget(pairPhone, 0, Qt::AlignVCenter);
-        auto* listenPairing = actionButton(QStringLiteral("Listen for PC pairing"));
-        connect(listenPairing, &QPushButton::clicked, this, [this] {
+        listenPairingButton = actionButton(QStringLiteral("Listen for PC pairing"));
+        connect(listenPairingButton, &QPushButton::clicked, this, [this] {
+            if (pairingListenerProcess) {
+                pairingListenerProcess->kill();
+                setStatus(QStringLiteral("Stopped listening for PC pairing."));
+                return;
+            }
             refreshPairingAddresses();
-            const QString addresses = localIpv4Addresses().join(QStringLiteral("\n"));
-            QMessageBox::information(this, QStringLiteral("Pairing address for this PC"),
-                QStringLiteral("Leave this listener running. The other PC can discover this computer automatically. "
-                    "Both computers must approve the identity check.\n\nActive network addresses:\n%1").arg(addresses));
             startWindowsPairingListener();
         });
-        top->addWidget(listenPairing, 0, Qt::AlignVCenter);
+        top->addWidget(listenPairingButton, 0, Qt::AlignVCenter);
         auto* refresh = actionButton(QStringLiteral("↻  Refresh"));
         connect(refresh, &QPushButton::clicked, this, [this] { refreshPeers(); });
         top->addWidget(refresh, 0, Qt::AlignVCenter);
@@ -1082,6 +1109,14 @@ private:
         return panel;
     }
 
+    void updateToggleButton(QPushButton* button, const QString& text, bool active) {
+        if (!button) return;
+        button->setText(text);
+        button->setObjectName(active ? QStringLiteral("activeButton") : QStringLiteral("secondaryButton"));
+        button->style()->unpolish(button);
+        button->style()->polish(button);
+    }
+
     void setStatus(const QString& message) {
         statusBar()->showMessage(message);
     }
@@ -1098,6 +1133,7 @@ private:
             return;
         }
         pairingListenerOutput.clear();
+        pairingListenerReady = false;
         pairingListenerProcess = new QProcess(this);
         pairingListenerProcess->setProgram(QString::fromStdWString(node.wstring()));
         pairingListenerProcess->setArguments({QStringLiteral("--pair-listen-lan"), QStringLiteral("45823")});
@@ -1107,6 +1143,12 @@ private:
             const QString output = QString::fromUtf8(pairingListenerProcess->readAllStandardOutput());
             static const QString prompt = QStringLiteral("Approve and trust this device? Type YES:");
             pairingListenerOutput += output;
+            if (!pairingListenerReady &&
+                pairingListenerOutput.contains(QStringLiteral("SavLink pairing listener waiting on"))) {
+                pairingListenerReady = true;
+                updateToggleButton(listenPairingButton, QStringLiteral("Listening for PC pairing"), true);
+                setStatus(QStringLiteral("Pairing listener is ready on port 45823."));
+            }
             if (pairingListenerOutput.contains(prompt)) {
                 const int promptAt = pairingListenerOutput.indexOf(prompt);
                 const QString details = pairingListenerOutput.left(promptAt).trimmed();
@@ -1124,6 +1166,8 @@ private:
                     pairingListenerProcess->deleteLater();
                     pairingListenerProcess = nullptr;
                 }
+                pairingListenerReady = false;
+                if (listenPairingButton) updateToggleButton(listenPairingButton, QStringLiteral("Listen for PC pairing"), false);
                 refreshPeers();
                 setStatus(success ? QStringLiteral("Incoming PC pairing completed.")
                                   : QStringLiteral("Pairing listener stopped. Start it again if needed."));
@@ -1133,10 +1177,12 @@ private:
             const QString error = pairingListenerProcess->errorString();
             pairingListenerProcess->deleteLater();
             pairingListenerProcess = nullptr;
+            pairingListenerReady = false;
             QMessageBox::critical(this, QStringLiteral("Could not start pairing listener"), error);
             return;
         }
-        setStatus(QStringLiteral("Listening for a trusted PC pairing request on port 45823."));
+        updateToggleButton(listenPairingButton, QStringLiteral("Starting pairing listener..."), false);
+        setStatus(QStringLiteral("Starting the pairing listener and preparing LAN discovery..."));
     }
 
     void startPcPairing() {
@@ -1345,21 +1391,27 @@ private:
         const DWORD mountedMask = GetLogicalDrives();
         if (mountedMask == 0) return;
         for (const auto& peer : peers) {
-            if (sessionIndex(peer.device_id) >= 0) continue;
+            // Recover every drive belonging to this peer. A peer can have more than
+            // one live mount (for example, mounts created before a dashboard restart).
             for (wchar_t letter = L'S'; letter <= L'Z'; ++letter) {
                 const DWORD bit = 1UL << (towupper(letter) - L'A');
                 if ((mountedMask & bit) == 0) continue;
+                const std::wstring drive = std::wstring(1, letter) + L":";
+                const bool alreadyTracked = std::any_of(sessions.begin(), sessions.end(),
+                    [&peer, &drive](const MountSession& session) {
+                        return session.id == peer.device_id && session.drive == drive;
+                    });
+                if (alreadyTracked) continue;
                 const std::wstring eventName = L"Local\\SavLinkUnmount_" +
                     widen(peer.device_id) + L"_" + letter;
                 HANDLE event = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, eventName.c_str());
                 if (!event) continue;
                 MountSession recovered;
                 recovered.id = peer.device_id;
-                recovered.drive = std::wstring(1, letter) + L":";
+                recovered.drive = drive;
                 recovered.event = event;
                 recovered.external = true;
                 sessions.push_back(std::move(recovered));
-                break;
             }
         }
     }
@@ -1375,8 +1427,8 @@ private:
             auto* item = new QListWidgetItem;
             const QString name = displayName(peer);
             const QString state = presenceText(peer.device_id);
-            item->setText(name + QStringLiteral("\n") + state);
-            item->setSizeHint(QSize(180, 68));
+            item->setText(name.toUpper() + QStringLiteral("\n") + state);
+            item->setSizeHint(QSize(180, 62));
             deviceList->addItem(item);
             if (QString::fromStdString(peer.device_id) == previous) restore = static_cast<int>(i);
         }
@@ -1428,9 +1480,12 @@ private:
         const QString drive = suggestedDrive(peer.device_id);
         const int driveIndex = driveBox->findText(drive);
         if (driveIndex >= 0) driveBox->setCurrentIndex(driveIndex);
-        const bool mounted = sessionIndex(peer.device_id) >= 0;
+        const int mounted = sessionCount(peer.device_id);
         mountButton->setEnabled(!peer.public_key_hex.empty());
-        mountButton->setText(mounted ? QStringLiteral("Unmount drive") : QStringLiteral("Mount in File Explorer"));
+        mountButton->setText(mounted > 1
+            ? QStringLiteral("Unmount all %1 drives").arg(mounted)
+            : mounted == 1 ? QStringLiteral("Unmount drive")
+                           : QStringLiteral("Mount in File Explorer"));
     }
 
     void renameSelected() {
@@ -1472,14 +1527,21 @@ private:
             return;
         }
         const auto peer = peers[static_cast<size_t>(row)];
-        const int existing = sessionIndex(peer.device_id);
-        if (existing >= 0) {
-            auto& session = sessions[static_cast<size_t>(existing)];
-            if (session.event && SetEvent(session.event)) {
-                session.unmount_requested_at = GetTickCount64();
-                session.unmount_warned = false;
-                setStatus(QStringLiteral("Unmount requested. Waiting for open files and operations to finish…"));
-            } else setStatus(QStringLiteral("Could not signal the mount worker."));
+        const int existing = sessionCount(peer.device_id);
+        if (existing > 0) {
+            int signalled = 0;
+            for (auto& session : sessions) {
+                if (session.id != peer.device_id) continue;
+                if (session.event && SetEvent(session.event)) {
+                    session.unmount_requested_at = GetTickCount64();
+                    session.unmount_warned = false;
+                    ++signalled;
+                }
+            }
+            if (signalled == existing)
+                setStatus(QStringLiteral("Unmount requested for %1 drive(s). Waiting for open files and operations to finish…").arg(signalled));
+            else
+                setStatus(QStringLiteral("Unmount signal sent to %1 of %2 drive(s). Refresh after Windows releases them.").arg(signalled).arg(existing));
             return;
         }
         if (peer.public_key_hex.empty()) {

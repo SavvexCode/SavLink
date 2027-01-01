@@ -1119,11 +1119,12 @@ namespace savlink::secure
                     if (used_generation) *used_generation = session_generation;
                     return response;
                 }
-                catch (const RemoteError&)
+                catch (const RemoteError& error)
                 {
                     diagnostic_log("remote peer rejected filesystem request opcode=" +
                         std::to_string(static_cast<unsigned int>(opcode)) +
-                        " generation=" + std::to_string(session_generation.load()));
+                        " generation=" + std::to_string(session_generation.load()) +
+                        " reason=" + error.what());
                     throw;
                 }
                 catch (const std::exception& error)
@@ -1329,6 +1330,7 @@ namespace savlink::secure
 
     void run_share_listener(std::uint16_t port, const std::filesystem::path& root, bool allow_lan, bool allow_write)
     {
+        const auto startup_started = std::chrono::steady_clock::now();
         savlink::filesystem::ReadOnlyShare validated_share(root);
         Winsock runtime;
         SocketHandle listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
@@ -1367,15 +1369,19 @@ namespace savlink::secure
                   << (allow_lan ? " (LAN mode; TLS and trusted-peer authentication required)\n" : " (loopback only)\n");
         std::cout << (allow_write ? "Owner enabled read/write access.\n" : "Owner enabled read-only access.\n");
         std::cout << "Approved share: " << validated_share.root().string() << "\n";
-        std::cout << "Accepting up to 16 concurrent authenticated client sessions. Press Ctrl+C to stop.\n";
-        diagnostic_log(std::string("share listener started port=") + std::to_string(port) +
-            " scope=" + (allow_lan ? "LAN" : "loopback") +
-            " access=" + (allow_write ? "read-write" : "read-only"));
         auto active_clients = std::make_shared<std::atomic<unsigned int>>(0);
         // Create the server certificate and Schannel credentials once per listener.
-        // Each client still receives an independent SecurityContext.
+        // Do not report readiness until the TLS endpoint can actually accept clients.
         auto server_certificate = std::make_shared<EphemeralCertificate>();
         auto server_credentials = std::make_shared<Credentials>(true, server_certificate->get());
+        const auto startup_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - startup_started).count();
+        diagnostic_log(std::string("share listener ready port=") + std::to_string(port) +
+            " startup_ms=" + std::to_string(startup_ms) +
+            " scope=" + (allow_lan ? "LAN" : "loopback") +
+            " access=" + (allow_write ? "read-write" : "read-only"));
+        std::cout << "Accepting up to 16 concurrent authenticated client sessions. Press Ctrl+C to stop. "
+                  << "(startup " << startup_ms << " ms)\n" << std::flush;
         const auto approved_root = validated_share.root();
         for (;;)
         {

@@ -28,9 +28,9 @@ public final class MainActivity extends Activity {
     private static final int PICK_FOLDER=41;
     private static final String GROUP="239.255.42.99";
     private static final int PORT=45821;
-    private static final int BG=0xff101714, PANEL=0xff19231f, PANEL2=0xff26352e;
-    private static final int TEXT=0xffc8d9cf, MUTED=0xff91a69a, BLUE=0xff72d9bd;
-    private static final int GREEN=0xffa8e36b, BORDER=0xff2d3b34;
+    private static final int BG=0xff0B1019, PANEL=0xff141E2C, PANEL2=0xff1B293B;
+    private static final int TEXT=0xffE9EEF7, MUTED=0xff93A4BC, BLUE=0xff397FE8;
+    private static final int GREEN=0xff66C6A8, BORDER=0xff223047;
 
     private final Map<String,PeerInfo> peers=new LinkedHashMap<>();
     private LinearLayout deviceGroups;
@@ -66,11 +66,12 @@ public final class MainActivity extends Activity {
             if(message==null)return;
             if(shareView!=null)shareView.setText(message);
             if(heroStatus!=null) heroStatus.setText(message.startsWith("Phone share server listening") ? "Your phone is sharing" : message);
+            if(message.startsWith("Phone share server listening") && shareButton!=null){shareButton.setText("Sharing active");setToggleStyle(shareButton,true);}
             if(message.startsWith("Phone share server listening on port")) beginDiscoveryWhenReady();
             if(message.startsWith("Share server stopped") || message.startsWith("Sharing failed") ||
                message.startsWith("Sharing not started")) {
                 shareRequested=false;
-                if(shareButton!=null)shareButton.setText("Start sharing");
+                if(shareButton!=null){shareButton.setText("Start sharing");setToggleStyle(shareButton,false);}
             }
         }
     };
@@ -78,7 +79,7 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().setStatusBarColor(BG);
-        getWindow().setNavigationBarColor(0xff0c120f);
+        getWindow().setNavigationBarColor(0xff0E1521);
         getWindow().getDecorView().setSystemUiVisibility(0);
         SharedPreferences prefs=getSharedPreferences("savlink",MODE_PRIVATE);
         try { identity=new AndroidIdentity(this); deviceId=identity.id(); }
@@ -99,7 +100,7 @@ public final class MainActivity extends Activity {
         bottomNav.setOrientation(LinearLayout.HORIZONTAL);
         bottomNav.setGravity(Gravity.CENTER);
         bottomNav.setPadding(dp(10),dp(7),dp(10),dp(7));
-        bottomNav.setBackgroundColor(0xff0c120f);
+        bottomNav.setBackgroundColor(0xff0E1521);
         root.addView(bottomNav,new LinearLayout.LayoutParams(-1,dp(66)));
         setContentView(root);
 
@@ -165,22 +166,8 @@ public final class MainActivity extends Activity {
         page.addView(label("Your devices, connected.",14,MUTED,false));
         space(page,dp(27));
 
-        page.addView(label("THIS PHONE",10,BLUE,true));
-        space(page,dp(9));
-        LinearLayout identity=row();
-        BrandMark mark=new BrandMark(this);
-        identity.addView(mark,new LinearLayout.LayoutParams(dp(42),dp(42)));
-        LinearLayout details=column();
-        details.setPadding(dp(13),0,0,0);
-        details.addView(label("This device",16,TEXT,true));
-        details.addView(label("ID  "+shortId(deviceId),11,MUTED,false));
-        identity.addView(details,new LinearLayout.LayoutParams(0,-2,1));
-        TextView state=label(shareRequested?"SHARING":"NOT SHARING",9,shareRequested?GREEN:MUTED,true);
-        identity.addView(state);
-        page.addView(identity);
+        // Keep the home screen focused on nearby devices; the app identity is already in the header.
         space(page,dp(18));
-        separator(page);
-        space(page,dp(20));
 
         LinearLayout nearbyHead=row();
         nearbyHead.addView(label("Nearby devices",20,TEXT,true),new LinearLayout.LayoutParams(0,-2,1));
@@ -200,7 +187,7 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams statusp=new LinearLayout.LayoutParams(-1,-2);
         statusp.topMargin=dp(10);
         page.addView(statusView,statusp);
-        discoverButton=button(running?"Stop discovery":"Start discovery",true);
+        discoverButton=button(running?"Discovery active":"Start discovery",running);
         LinearLayout.LayoutParams dbp=new LinearLayout.LayoutParams(dp(178),dp(42));
         dbp.topMargin=dp(14);
         page.addView(discoverButton,dbp);
@@ -225,7 +212,7 @@ public final class MainActivity extends Activity {
         pbp.topMargin=dp(10);
         page.addView(pairButton,pbp);
         pairButton.setOnClickListener(v->startPairing());
-        if(pairingActive){pairButton.setEnabled(false);pairView.setText("Waiting for your PC to connect");}
+        if(pairingActive){pairButton.setEnabled(false);pairButton.setText("Listening for pairing");setToggleStyle(pairButton,true);pairView.setText("Waiting for your PC to connect");}
         space(page,dp(22));
         TextView note=label("Your network. Your devices. Your choice.",11,MUTED,false);
         note.setGravity(Gravity.CENTER);
@@ -263,7 +250,7 @@ public final class MainActivity extends Activity {
         space(page,dp(8));
         shareView=label(shareRequested?"Sharing service is running or starting.":"Sharing is currently stopped.",13,MUTED,false);
         page.addView(shareView);
-        shareButton=button(shareRequested?"Stop sharing":"Start sharing",true);
+        shareButton=button(shareRequested?"Sharing active":"Start sharing",shareRequested);
         LinearLayout.LayoutParams sbp=new LinearLayout.LayoutParams(dp(158),dp(42));
         sbp.topMargin=dp(12);
         page.addView(shareButton,sbp);
@@ -698,9 +685,9 @@ public final class MainActivity extends Activity {
         LinearLayout item=column();
         item.setGravity(Gravity.CENTER);
         item.setPadding(dp(2),dp(1),dp(2),dp(1));
-        TextView symbol=label(glyph,19,selected?GREEN:MUTED,true);
+        TextView symbol=label(glyph,19,selected?BLUE:MUTED,true);
         symbol.setGravity(Gravity.CENTER);
-        symbol.setBackground(round(selected?0xff26382f:0x00000000,dp(16)));
+        symbol.setBackground(round(selected?0xff1A3150:0x00000000,dp(16)));
         item.addView(symbol,new LinearLayout.LayoutParams(dp(48),dp(29)));
         TextView caption=label(name,10,selected?BLUE:MUTED,selected);
         caption.setGravity(Gravity.CENTER);
@@ -715,6 +702,8 @@ public final class MainActivity extends Activity {
         if(identity==null) { pairView.setText("Device identity could not be initialized"); return; }
         pairingActive=true;
         pairButton.setEnabled(false);
+        pairButton.setText("Listening for pairing");
+        setToggleStyle(pairButton,true);
         if(pairingIndicator!=null)pairingIndicator.setActive(true);
         SavLinkPairing.listen(this,identity,(name,id,fp,result)->new AlertDialog.Builder(this)
             .setTitle("Does your PC show this code?")
@@ -727,7 +716,7 @@ public final class MainActivity extends Activity {
                 if(message.startsWith("Paired with")||message.startsWith("Pairing stopped")) {
                     pairingActive=false;
                     notifyFilesApp();
-                    if(pairButton!=null)pairButton.setEnabled(true);
+                    if(pairButton!=null){pairButton.setEnabled(true);pairButton.setText("Listen for pairing request");setToggleStyle(pairButton,false);}
                     if(pairingIndicator!=null)pairingIndicator.setActive(false);
                     refreshDeviceGroups();
                 }
@@ -781,11 +770,15 @@ public final class MainActivity extends Activity {
     private Button button(String title,boolean primary) {
         Button b=new Button(this); b.setText(title); b.setAllCaps(false); b.setTextSize(13);
         b.setTypeface(android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.BOLD));
-        b.setTextColor(primary?0xff061321:TEXT);
+        b.setTextColor(primary?0xffffffff:TEXT);
         b.setBackground(round(primary?BLUE:PANEL2,dp(10)));
         b.setPadding(dp(10),0,dp(10),0);
         if(Build.VERSION.SDK_INT>=21)b.setStateListAnimator(null);
         return b;
+    }
+    private void setToggleStyle(Button target,boolean active) {
+        target.setBackground(round(active?GREEN:PANEL2,dp(10)));
+        target.setTextColor(active?0xff07140F:TEXT);
     }
     private TextView pill(String value,int background,int foreground) {
         TextView t=label(value,9,foreground,true); t.setPadding(dp(9),dp(6),dp(9),dp(6)); t.setBackground(round(background,dp(20))); return t;
@@ -886,7 +879,7 @@ public final class MainActivity extends Activity {
             c.drawLine(34,22,42,22,p);
             c.drawLine(18,12.5f,30,12.5f,p);
             p.setStyle(Paint.Style.FILL);
-            p.setColor(GREEN);
+            p.setColor(BLUE);
             c.drawCircle(24,12.5f,2.8f,p);
             p.setStyle(Paint.Style.STROKE);
             p.setColor(BLUE);
@@ -895,7 +888,7 @@ public final class MainActivity extends Activity {
             p.setStrokeWidth(1.7f);
             c.drawLine(21,31,27,31,p);
             p.setStyle(Paint.Style.FILL);
-            p.setColor(GREEN);
+            p.setColor(BLUE);
             c.drawCircle(24,42,1.2f,p);
             c.restore();
         }
@@ -947,7 +940,7 @@ public final class MainActivity extends Activity {
     private void startDiscovery() {
         if(running)return;
         running=true;
-        if(discoverButton!=null)discoverButton.setText("Stop discovery");
+        if(discoverButton!=null){discoverButton.setText("Discovery active");setToggleStyle(discoverButton,true);}
         if(discoveryIndicator!=null) {
             discoveryIndicator.setBackground(round(GREEN,dp(8)));
             animateDiscoveryIndicator();
@@ -970,7 +963,7 @@ public final class MainActivity extends Activity {
     private void stopDiscovery() {
         running=false; deviceUiHandler.removeCallbacks(deviceRefresh); if(socket!=null)socket.close();
         if(lock!=null&&lock.isHeld())lock.release();
-        if(discoverButton!=null)discoverButton.setText("Start discovery");
+        if(discoverButton!=null){discoverButton.setText("Start discovery");setToggleStyle(discoverButton,false);}
         if(discoveryIndicator instanceof SignalPulseView)
             ((SignalPulseView)discoveryIndicator).setActive(false);
         if(statusView!=null)statusView.setText("Discovery paused");
@@ -1014,7 +1007,7 @@ public final class MainActivity extends Activity {
             running=false;
             deviceUiHandler.removeCallbacks(deviceRefresh);
             runOnUiThread(()->{
-                if(discoverButton!=null)discoverButton.setText("Start discovery");
+                if(discoverButton!=null){discoverButton.setText("Start discovery");setToggleStyle(discoverButton,false);}
                 if(discoveryIndicator instanceof SignalPulseView)
                     ((SignalPulseView)discoveryIndicator).setActive(false);
             });
@@ -1036,7 +1029,7 @@ public final class MainActivity extends Activity {
         if(shareRequested)return;
         shareRequested=true;
         getSharedPreferences("savlink",MODE_PRIVATE).edit().putBoolean("sharing_enabled",true).apply();
-        if(shareButton!=null)shareButton.setText("Stop sharing");
+        if(shareButton!=null){shareButton.setText("Starting sharing");setToggleStyle(shareButton,true);}
         if(shareView!=null)shareView.setText("Starting secure sharing service…");
         if(heroStatus!=null)heroStatus.setText("Starting phone sharing…");
         Intent service=new Intent(this,SavLinkShareService.class).setAction(SavLinkShareService.ACTION_START);
@@ -1052,7 +1045,7 @@ public final class MainActivity extends Activity {
         shareRequested=false;
         getSharedPreferences("savlink",MODE_PRIVATE).edit().putBoolean("sharing_enabled",false).apply();
         stopService(new Intent(this,SavLinkShareService.class));
-        if(shareButton!=null)shareButton.setText("Start sharing");
+        if(shareButton!=null){shareButton.setText("Start sharing");setToggleStyle(shareButton,false);}
         if(shareView!=null)shareView.setText("Stopping background sharing service…");
         if(heroStatus!=null)heroStatus.setText("Sharing is stopped");
     }
